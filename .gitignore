@@ -1,0 +1,10 @@
+.venv/
+.build_venv/
+__pycache__/
+*.pyc
+build/
+dist/
+VocalForgeData/
+EditKhmerData/
+*.zip
+*.log
