@@ -596,6 +596,40 @@ class EnvironmentInstaller:
         except Exception:
             return False
 
+    def _sanitize_managed_python_dir(self) -> None:
+        """Remove broken NTFS junctions/symlinks and stale .temp dirs in runtime/python."""
+        py_root = RUNTIME_DIR / "python"
+        if not py_root.is_dir():
+            return
+        py_rel = "python.exe" if IS_WINDOWS else "bin/python3"
+        try:
+            with os.scandir(py_root) as it:
+                for entry in it:
+                    p = Path(entry.path)
+                    if entry.name == ".temp":
+                        shutil.rmtree(p, ignore_errors=True)
+                        continue
+                    try:
+                        os.stat(p)
+                        lstat_res = os.lstat(p)
+                        is_reparse = (
+                            bool(getattr(lstat_res, "st_file_attributes", 0) & 0x0400)
+                            if IS_WINDOWS
+                            else p.is_symlink()
+                        )
+                        if is_reparse and entry.name.startswith("cpython-") and not (p / py_rel).is_file():
+                            raise OSError("Broken python link")
+                    except OSError:
+                        self.state.log(f"Dọn liên kết Python hỏng: {p.name}")
+                        for remover in (os.rmdir, os.unlink, lambda x: shutil.rmtree(x, ignore_errors=True)):
+                            try:
+                                remover(p)
+                                break
+                            except OSError:
+                                pass
+        except OSError:
+            pass
+
     def _run_install(self, force_cpu: bool, mode: str = "all") -> None:
         try:
             self._install_ffmpeg()
@@ -620,20 +654,26 @@ class EnvironmentInstaller:
                 if VENV_DIR.exists():
                     self.state.log("Phát hiện venv cũ bị hỏng hoặc sai đường dẫn — đang tạo lại...")
                     shutil.rmtree(VENV_DIR, ignore_errors=True)
-                self._run_hidden_streamed(
-                    [
-                        str(uv_path),
-                        "venv",
-                        "--managed-python",
-                        "--python",
-                        "3.11",
-                        "--clear",
-                        "--relocatable",
-                        str(VENV_DIR),
-                    ],
-                    env,
-                    "Tạo môi trường Python 3.11",
-                )
+                self._sanitize_managed_python_dir()
+                venv_cmd = [
+                    str(uv_path),
+                    "venv",
+                    "--managed-python",
+                    "--python",
+                    "3.11",
+                    "--clear",
+                    "--relocatable",
+                    str(VENV_DIR),
+                ]
+                try:
+                    self._run_hidden_streamed(venv_cmd, env, "Tạo môi trường Python 3.11", retries=1)
+                except Exception as first_exc:
+                    if self._cancel_event.is_set():
+                        raise
+                    self.state.log(f"Đang dọn thư mục Python quản lý và thử lại: {first_exc}")
+                    shutil.rmtree(RUNTIME_DIR / "python", ignore_errors=True)
+                    shutil.rmtree(VENV_DIR, ignore_errors=True)
+                    self._run_hidden_streamed(venv_cmd, env, "Tạo môi trường Python 3.11", retries=2)
                 ai_py = get_ai_python_path()
 
             if not ai_py:

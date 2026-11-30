@@ -435,6 +435,23 @@ class TestVocalForgeCore(unittest.TestCase):
             self.assertIn("--clear", venv_cmd)
             self.assertIn("--relocatable", venv_cmd)
 
+            # Verify _sanitize_managed_python_dir removes broken junctions & .temp
+            import os, subprocess as _sp
+            py_dir = rt / "python"
+            (py_dir / ".temp").mkdir(parents=True, exist_ok=True)
+            if cfg.IS_WINDOWS:
+                real_t = py_dir / "tmp_target"
+                real_t.mkdir(exist_ok=True)
+                broken_j = py_dir / "cpython-3.11-windows-x86_64-none"
+                if not os.path.lexists(broken_j):
+                    _sp.run(["cmd", "/c", "mklink", "/J", str(broken_j), str(real_t)], check=True, capture_output=True)
+                real_t.rmdir()
+                self.assertTrue(os.path.lexists(broken_j))
+                with patch("backend.installer.RUNTIME_DIR", rt):
+                    inst._sanitize_managed_python_dir()
+                self.assertFalse(os.path.lexists(broken_j))
+                self.assertFalse((py_dir / ".temp").exists())
+
     def test_video_export_gpu_cpu_fallback(self) -> None:
         from unittest.mock import patch
         from backend.audio_engine import ExportManager, ExportTask
