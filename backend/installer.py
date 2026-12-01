@@ -689,9 +689,11 @@ class EnvironmentInstaller:
                 if use_cuda:
                     self.state.message = f"Phát hiện {gpu['name']} — Đang tải PyTorch CUDA (~2.5 GB)..."
                     torch_index = "https://download.pytorch.org/whl/cu121"
+                    torch_specs = ["torch==2.4.1+cu121", "torchaudio==2.4.1+cu121"]
                 else:
                     self.state.message = "Đang tải PyTorch (chế độ CPU ~350 MB)..."
                     torch_index = "https://download.pytorch.org/whl/cpu"
+                    torch_specs = ["torch==2.4.1+cpu", "torchaudio==2.4.1+cpu"]
 
                 self._run_hidden_streamed(
                     [
@@ -700,8 +702,7 @@ class EnvironmentInstaller:
                         "install",
                         "--python",
                         str(ai_py),
-                        "torch==2.4.1",
-                        "torchaudio==2.4.1",
+                        *torch_specs,
                         "--index-url",
                         torch_index,
                     ],
@@ -746,9 +747,13 @@ class EnvironmentInstaller:
 
                 # Remove conflicting onnxruntime packages so switching CPU/DML/CUDA stays clean
                 conflict_pkgs = (
-                    ["onnxruntime", "onnxruntime-directml"]
+                    ["onnxruntime", "onnxruntime-directml", "onnxruntime-openvino"]
                     if use_cuda
-                    else ["onnxruntime-gpu", "onnxruntime"] if IS_WINDOWS else ["onnxruntime-gpu", "onnxruntime-directml"]
+                    else (
+                        ["onnxruntime-gpu", "onnxruntime", "onnxruntime-openvino"]
+                        if (IS_WINDOWS and not force_cpu)
+                        else ["onnxruntime-gpu", "onnxruntime-directml", "onnxruntime-openvino"]
+                    )
                 )
                 for conflict_pkg in conflict_pkgs:
                     try:
