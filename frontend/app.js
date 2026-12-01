@@ -448,7 +448,7 @@
 
       if (Array.isArray(saved.mediaPool) && saved.mediaPool.length) {
         for (const m of saved.mediaPool) {
-          state.mediaPool.push({ ...m, peaks: Array(160).fill(0.22) });
+          state.mediaPool.push({ ...m, peaks: [], peaksLoading: true });
         }
         renderMediaPool();
         refreshOcrVideoSelector();
@@ -457,7 +457,7 @@
       if (Array.isArray(saved.tracks) && saved.tracks.length) {
         state.tracks = saved.tracks.map((tr) => ({
           ...tr,
-          clips: (tr.clips || []).map((c) => ({ ...c, peaks: Array(160).fill(0.22) })),
+          clips: (tr.clips || []).map((c) => ({ ...c, peaks: [], peaksLoading: true })),
         }));
       }
 
@@ -474,21 +474,18 @@
         zoomToFit();
       }
 
-      // Reload cached waveform peaks in background
+      // Reload cached waveform peaks in background for all mediaPool items AND timeline clips
+      const peakPaths = new Set();
       for (const m of state.mediaPool) {
-        api(`/api/audio/peaks?path=${encodeURIComponent(m.path)}&points=2400`)
-          .then((peakData) => {
-            if (!peakData || !Array.isArray(peakData.peaks)) return;
-            m.peaks = peakData.peaks;
-            for (const tr of state.tracks) {
-              for (const c of tr.clips) {
-                if (c.path === m.path) c.peaks = peakData.peaks;
-              }
-            }
-            renderMediaPool();
-            renderTimeline();
-          })
-          .catch(() => {});
+        if (m.path) peakPaths.add(m.path);
+      }
+      for (const tr of state.tracks) {
+        for (const c of tr.clips) {
+          if (c.path) peakPaths.add(c.path);
+        }
+      }
+      for (const p of peakPaths) {
+        fetchWaveformPeaksForPath(p);
       }
     } catch (_) {
     } finally {
@@ -754,6 +751,74 @@
   $("btn-close-shortcuts").addEventListener("click", () => $("shortcuts-modal").classList.add("hidden"));
 
   // ---------------- Media Pool ----------------
+  const inFlightPeakPaths = new Set();
+
+  function computePeakMax(peaks) {
+    if (!peaks || !peaks.length) return 1.0;
+    let mx = 0;
+    for (let i = 0; i < peaks.length; i++) {
+      if (peaks[i] > mx) mx = peaks[i];
+    }
+    return Math.max(0.18, Math.min(1.0, mx));
+  }
+
+  function bucketMaxPeak(peaks, idxStart, idxEnd) {
+    const len = peaks.length;
+    const s = Math.max(0, Math.min(len - 1, idxStart));
+    const e = Math.max(s, Math.min(len - 1, idxEnd));
+    let m = 0;
+    for (let i = s; i <= e; i++) {
+      const v = peaks[i];
+      if (v > m) m = v;
+    }
+    return m;
+  }
+
+  function fetchWaveformPeaksForPath(filePath) {
+    if (!filePath || inFlightPeakPaths.has(filePath)) return;
+    inFlightPeakPaths.add(filePath);
+    api(`/api/audio/peaks?path=${encodeURIComponent(filePath)}&points=4000`)
+      .then((peakData) => {
+        if (!peakData || !Array.isArray(peakData.peaks)) return;
+        const pMax = computePeakMax(peakData.peaks);
+        const hasAudio = peakData.has_audio !== false && peakData.peaks.some((v) => v >= 0.012);
+        for (const m of state.mediaPool) {
+          if (m.path === filePath || m.path === peakData.path) {
+            m.peaks = peakData.peaks;
+            m.peakMax = pMax;
+            m.hasAudio = hasAudio;
+            m.peaksLoading = false;
+          }
+        }
+        for (const tr of state.tracks) {
+          for (const c of tr.clips) {
+            if (c.path === filePath || c.path === peakData.path) {
+              c.peaks = peakData.peaks;
+              c.peakMax = pMax;
+              c.hasAudio = hasAudio;
+              c.peaksLoading = false;
+            }
+          }
+        }
+        renderMediaPool();
+        renderTimeline();
+      })
+      .catch(() => {
+        for (const m of state.mediaPool) {
+          if (m.path === filePath) m.peaksLoading = false;
+        }
+        for (const tr of state.tracks) {
+          for (const c of tr.clips) {
+            if (c.path === filePath) c.peaksLoading = false;
+          }
+        }
+        renderTimeline();
+      })
+      .finally(() => {
+        inFlightPeakPaths.delete(filePath);
+      });
+  }
+
   async function importFilesToMediaPool(paths, tag = null, addOpts = false) {
     const opts = typeof addOpts === "boolean" ? { autoAdd: addOpts } : addOpts || {};
     let runningOffset = opts.startAtSec != null ? opts.startAtSec : null;
@@ -762,14 +827,18 @@
       let item = state.mediaPool.find((m) => m.path === p);
       if (!item) {
         try {
-          const data = await api(`/api/audio/probe?path=${encodeURIComponent(p)}&points=2400`);
+          const data = await api(`/api/audio/probe?path=${encodeURIComponent(p)}&points=4000`);
           const isVid = isVideoPath(data.path || data.name);
+          const hasCachedPeaks = Boolean(data.cached && Array.isArray(data.peaks) && data.peaks.length);
           item = {
             id: uid(),
             name: data.name,
             path: data.path,
             duration: data.duration,
-            peaks: data.peaks,
+            peaks: hasCachedPeaks ? data.peaks : [],
+            peakMax: hasCachedPeaks ? computePeakMax(data.peaks) : 1.0,
+            hasAudio: data.has_audio !== false,
+            peaksLoading: !hasCachedPeaks,
             tag: tag || (isVid ? "VIDEO" : null),
             isVideo: isVid,
           };
@@ -782,20 +851,8 @@
           scheduleSaveWorkspace();
           toast(`Đã nạp nhanh: ${item.name}`);
 
-          if (!data.cached) {
-            api(`/api/audio/peaks?path=${encodeURIComponent(p)}&points=2400`)
-              .then((peakData) => {
-                if (!peakData || !Array.isArray(peakData.peaks)) return;
-                item.peaks = peakData.peaks;
-                for (const tr of state.tracks) {
-                  for (const c of tr.clips) {
-                    if (c.path === item.path) c.peaks = peakData.peaks;
-                  }
-                }
-                renderMediaPool();
-                renderTimeline();
-              })
-              .catch(() => {});
+          if (!hasCachedPeaks) {
+            fetchWaveformPeaksForPath(item.path);
           }
         } catch (err) {
           toast(`Lỗi nạp file: ${err.message}`, "error");
@@ -842,20 +899,45 @@
 
   $("btn-delete-media").addEventListener("click", deleteSelectedMediaItems);
 
-  function drawMiniWaveform(canvas, peaks) {
+  function drawMiniWaveform(canvas, peaks, peakMax = 1.0, loading = false) {
     const ctx = canvas.getContext("2d");
     const w = (canvas.width = 160);
     const h = (canvas.height = 62);
     ctx.clearRect(0, 0, w, h);
-    if (!peaks || !peaks.length) return;
-    ctx.fillStyle = "rgba(0, 210, 211, 0.72)";
-    const bars = 46;
+
+    const baseY = h - 7;
+    // CapCut-style thin baseline so silent gaps are crystal clear
+    ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.fillRect(2, baseY, w - 4, 1);
+
+    if (loading || !peaks || !peaks.length) {
+      if (loading) {
+        ctx.fillStyle = "rgba(0, 210, 211, 0.35)";
+        ctx.font = "600 9.5px Segoe UI, sans-serif";
+        ctx.fillText("Đang đọc sóng âm...", 8, h / 2 + 3);
+      }
+      return;
+    }
+
+    const refMax = Math.max(0.18, Number(peakMax) || computePeakMax(peaks));
+    const bars = 64;
     const step = peaks.length / bars;
-    const mid = h / 2;
+    const maxH = h - 18;
+    const barSlot = (w - 4) / bars;
+
     for (let i = 0; i < bars; i++) {
-      const val = peaks[Math.min(peaks.length - 1, Math.floor(i * step))] || 0.05;
-      const bh = Math.max(3, val * (h - 14));
-      ctx.fillRect(i * (w / bars) + 1, mid - bh / 2, 2.2, bh);
+      const i0 = Math.floor(i * step);
+      const i1 = Math.max(i0, Math.floor((i + 1) * step) - 1);
+      const raw = bucketMaxPeak(peaks, i0, i1);
+      if (raw < 0.014) continue; // Silence -> flat baseline only
+      const norm = Math.pow(Math.min(1.0, raw / refMax), 0.78);
+      const bh = Math.max(2, norm * maxH);
+      const bx = 2 + i * barSlot;
+      const bw = Math.max(1.3, barSlot - 0.6);
+      ctx.fillStyle = "rgba(0, 210, 211, 0.75)";
+      ctx.fillRect(bx, baseY - bh, bw, bh);
+      ctx.fillStyle = "rgba(165, 243, 252, 0.92)";
+      ctx.fillRect(bx, baseY - bh, bw, 1.3);
     }
   }
 
@@ -886,7 +968,7 @@
         <div class="media-name">${escapeHtml(item.name)}</div>
       `;
 
-      drawMiniWaveform(card.querySelector("canvas"), item.peaks);
+      drawMiniWaveform(card.querySelector("canvas"), item.peaks, item.peakMax, item.peaksLoading);
 
       card.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -926,7 +1008,14 @@
 
       card.querySelector(".media-sep-btn").addEventListener("click", (e) => {
         e.stopPropagation();
-        triggerSeparateForPath(item.path);
+        const target = resolveTimelineTarget({ videoOnly: false, preferPath: item.path });
+        triggerSeparateTarget(target || {
+          path: item.path,
+          name: item.name,
+          startSec: 0,
+          endSec: round3(item.duration || 0),
+          timelineStart: 0,
+        });
       });
 
       grid.appendChild(card);
@@ -1017,7 +1106,10 @@
     }
   });
 
-  async function triggerSeparateForPath(filePath) {
+  async function triggerSeparateTarget(target) {
+    if (!target || !target.path) {
+      return toast("Hãy chọn một đoạn Video / Audio ở Timeline bên dưới.", "error");
+    }
     const model = $("sep-model").value;
     const stems = $("sep-stems").value;
     const isMdx = model === "mdx_vocal" && stems === "2stems";
@@ -1026,25 +1118,41 @@
       toast(isMdx ? "Hãy bấm Cài đặt để thiết lập bộ ONNX trước khi tách giọng." : "Hãy bấm 'Tải & Cài đầy đủ' để cài Demucs AI trước khi tách 4 stems.", "error");
       return;
     }
+    const startSec = round3(Math.max(0, target.startSec || 0));
+    const endSec = round3(Math.max(0, target.endSec || 0));
+    const timelineStart = round3(Math.max(0, target.timelineStart || 0));
     try {
       await api("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          input_path: filePath,
+          input_path: target.path,
           stems,
           model,
           chunk_duration: Number($("sep-chunk").value),
           output_format: $("sep-format").value,
           device: "auto",
+          start_sec: startSec,
+          end_sec: endSec,
+          timeline_start: timelineStart,
         }),
       });
       switchLeftTab("demucs");
-      toast(isMdx ? "Đã bắt đầu tách giọng nhanh bằng MDX-Net!" : "Đã bắt đầu tách giọng bằng Demucs!", "success");
+      const rangeLabel = endSec > startSec
+        ? `khúc ${formatTime(startSec, false)} → ${formatTime(endSec, false)}`
+        : "toàn tệp";
+      toast(isMdx ? `Đang tách giọng nhanh (MDX-Net) ${rangeLabel}!` : `Đang tách giọng (Demucs) ${rangeLabel}!`, "success");
       refreshJobs();
     } catch (err) {
       toast(`Không thể tách: ${err.message}`, "error");
     }
+  }
+
+  if ($("btn-start-sep")) {
+    $("btn-start-sep").addEventListener("click", () => {
+      const target = resolveTimelineTarget({ videoOnly: false });
+      triggerSeparateTarget(target);
+    });
   }
 
   async function refreshJobs() {
@@ -1082,12 +1190,23 @@
       const card = document.createElement("div");
       card.className = "job-card";
       const eta = job.status === "running" && job.eta_seconds ? ` • ${formatEta(job.eta_seconds)}` : "";
+      const rangeMeta = job.end_sec > job.start_sec
+        ? `${formatTime(job.start_sec, false)}→${formatTime(job.end_sec, false)} • `
+        : "";
+      const stText = job.status === "completed"
+        ? "Xong"
+        : job.status === "running"
+          ? `${Math.round(job.progress || 0)}%`
+          : job.status === "paused"
+            ? "Tạm dừng"
+            : job.status;
       card.innerHTML = `
         <div class="job-top">
           <div class="job-name" title="${escapeHtml(job.input_name)}">${escapeHtml(job.input_name)}</div>
-          <span class="job-badge ${job.status}">${job.status === "completed" ? "Xong" : job.status === "running" ? "Đang tách" : job.status === "paused" ? "Tạm dừng" : job.status}</span>
+          <span class="job-badge ${job.status}">${escapeHtml(stText)}</span>
         </div>
-        <div class="job-meta">${formatTime(job.total_duration, false)} • ${job.completed_chunks.length}/${job.total_chunks} khúc${eta}</div>
+        <div class="job-meta">${rangeMeta}${formatTime(job.total_duration, false)} • ${job.completed_chunks.length}/${job.total_chunks} khúc${eta}</div>
+        ${job.message && job.status !== "completed" ? `<div class="job-meta" style="color:var(--cyan); margin-top:2px;">${escapeHtml(job.message)}</div>` : ""}
         <div class="progress-bar"><div class="progress-fill" style="width:${Math.min(100, job.progress || 0)}%"></div></div>
         <div class="job-actions"></div>
       `;
@@ -1109,7 +1228,11 @@
         actions.appendChild(mkBtn("＋ Xuống Timeline", "btn-cyan btn-xs", async () => {
           for (const [stem, p] of Object.entries(job.output_files)) {
             const tag = stem === "vocals" ? "Vocals" : stem === "no_vocals" ? "Beat" : stem;
-            await importFilesToMediaPool([p], tag, { autoAdd: true, forceNewTrack: true });
+            await importFilesToMediaPool([p], tag, {
+              autoAdd: true,
+              forceNewTrack: true,
+              startAtSec: job.timeline_start || 0,
+            });
           }
           zoomToFit();
         }));
@@ -1149,36 +1272,46 @@
     });
   });
 
-  function resolveSubtitleTarget(videoOnly = true) {
-    const selFound = state.selectedClipId ? findClipById(state.selectedClipId) : null;
-    if (selFound && (!videoOnly || isVideoPath(selFound.clip.path))) {
-      const c = selFound.clip;
-      return {
-        path: c.path,
-        name: c.name,
-        startSec: round3(Math.max(0, c.trimStart || 0)),
-        endSec: round3(Math.max(c.trimStart || 0, c.trimEnd || 0)),
-        timelineStart: round3(Math.max(0, c.startTime || 0)),
-        fromSelection: true,
-      };
+  function clipToTarget(c, extra = {}) {
+    return {
+      path: c.path,
+      name: c.name,
+      startSec: round3(Math.max(0, c.trimStart || 0)),
+      endSec: round3(Math.max(c.trimStart || 0, c.trimEnd || 0)),
+      timelineStart: round3(Math.max(0, c.startTime || 0)),
+      ...extra,
+    };
+  }
+
+  function resolveTimelineTarget({ videoOnly = true, preferPath = null, exactClip = null } = {}) {
+    if (exactClip && (!videoOnly || isVideoPath(exactClip.path))) {
+      return clipToTarget(exactClip, { fromSelection: true });
     }
+    const selFound = state.selectedClipId ? findClipById(state.selectedClipId) : null;
+    if (selFound && (!videoOnly || isVideoPath(selFound.clip.path)) && (!preferPath || selFound.clip.path === preferPath)) {
+      return clipToTarget(selFound.clip, { fromSelection: true });
+    }
+
+    const candidates = [];
     for (const tr of state.tracks) {
       for (const c of tr.clips) {
-        if (!videoOnly || isVideoPath(c.path)) {
-          return {
-            path: c.path,
-            name: c.name,
-            startSec: round3(Math.max(0, c.trimStart || 0)),
-            endSec: round3(Math.max(c.trimStart || 0, c.trimEnd || 0)),
-            timelineStart: round3(Math.max(0, c.startTime || 0)),
-            fromSelection: false,
-            fromTimeline: true,
-          };
+        if ((!videoOnly || isVideoPath(c.path)) && (!preferPath || c.path === preferPath)) {
+          candidates.push(c);
         }
       }
     }
-    const poolItem = state.mediaPool.find((m) => (!videoOnly || m.isVideo) && m.path === state.activeVideoPath) ||
-      state.mediaPool.find((m) => !videoOnly || m.isVideo);
+    if (candidates.length) {
+      const ph = state.playhead;
+      const underPlayhead = candidates.find((c) => {
+        const dur = Math.max(0.05, (c.trimEnd || 0) - (c.trimStart || 0));
+        return ph >= (c.startTime || 0) - 0.05 && ph <= (c.startTime || 0) + dur + 0.05;
+      });
+      return clipToTarget(underPlayhead || candidates[0], { fromSelection: false, fromTimeline: true });
+    }
+
+    const poolItem = (preferPath && state.mediaPool.find((m) => m.path === preferPath && (!videoOnly || m.isVideo)))
+      || state.mediaPool.find((m) => (!videoOnly || m.isVideo) && m.path === state.activeVideoPath)
+      || state.mediaPool.find((m) => !videoOnly || m.isVideo);
     if (poolItem) {
       return {
         path: poolItem.path,
@@ -1191,6 +1324,10 @@
       };
     }
     return null;
+  }
+
+  function resolveSubtitleTarget(videoOnly = true) {
+    return resolveTimelineTarget({ videoOnly });
   }
 
   function formatTargetSummary(el, target, emptyMsg) {
@@ -1222,6 +1359,11 @@
     formatTargetSummary(
       $("whisper-target-info"),
       resolveSubtitleTarget(false),
+      "Hãy bấm chọn 1 đoạn Video / Audio ở Timeline bên dưới"
+    );
+    formatTargetSummary(
+      $("sep-target-info"),
+      resolveTimelineTarget({ videoOnly: false }),
       "Hãy bấm chọn 1 đoạn Video / Audio ở Timeline bên dưới"
     );
   }
@@ -1846,7 +1988,10 @@
       name: item.name,
       path: item.path,
       duration: item.duration,
-      peaks: item.peaks,
+      peaks: item.peaks || [],
+      peakMax: item.peakMax || computePeakMax(item.peaks),
+      hasAudio: item.hasAudio !== false,
+      peaksLoading: Boolean(item.peaksLoading),
       startTime: Math.max(0, round3(startAt)),
       trimStart: 0,
       trimEnd: item.duration,
@@ -2671,17 +2816,58 @@
           ctx.fill();
           ctx.stroke();
 
-          if (clip.peaks && clip.peaks.length && clip.duration > 0) {
-            const visStart = Math.max(0, Math.floor(scrollLeft - x));
-            const visEnd = Math.min(Math.ceil(w), Math.ceil(scrollLeft + viewW - x));
-            const midY = cy + ch / 2 + 5;
-            const maxAmp = (ch - 20) / 2;
-            ctx.fillStyle = tr.muted ? "#585e70" : `${tr.color}cc`;
-            for (let px = visStart; px < visEnd; px += 2) {
-              const srcTime = clip.trimStart + (px / w) * clipDur;
-              const idx = Math.min(clip.peaks.length - 1, Math.max(0, Math.floor((srcTime / clip.duration) * clip.peaks.length)));
-              const amp = Math.max(1.5, clip.peaks[idx] * maxAmp * Math.min(1.5, clip.volume));
-              ctx.fillRect(x + px, midY - amp, 1.4, amp * 2);
+          // CapCut-style bottom-up audio waveform (clear voiced peaks vs flat silent gaps)
+          const waveBaseY = cy + ch - 4;
+          const waveMaxH = Math.max(12, ch - 21);
+          const visStart = Math.max(3, Math.floor(scrollLeft - x));
+          const visEnd = Math.min(Math.ceil(w) - 3, Math.ceil(scrollLeft + viewW - x));
+
+          if (visEnd > visStart) {
+            // Subtle baseline across clip so silent segments stand out cleanly
+            ctx.fillStyle = tr.muted ? "rgba(120, 128, 148, 0.22)" : "rgba(255, 255, 255, 0.16)";
+            ctx.fillRect(x + visStart, waveBaseY, visEnd - visStart, 1);
+
+            if (clip.peaks && clip.peaks.length && clip.duration > 0 && clip.hasAudio !== false) {
+              const pLen = clip.peaks.length;
+              const refMax = Math.max(0.18, Number(clip.peakMax) || computePeakMax(clip.peaks));
+              const volGain = Math.min(1.5, Math.max(0, Number(clip.volume ?? 1)));
+              const barStep = 2;
+              const fillMain = tr.muted ? "rgba(105, 114, 136, 0.52)" : `${tr.color}bb`;
+              const fillTop = tr.muted ? "rgba(148, 156, 176, 0.65)" : "#e0fefe";
+
+              for (let px = visStart; px < visEnd; px += barStep) {
+                const t0 = clip.trimStart + (px / w) * clipDur;
+                const t1 = clip.trimStart + ((px + barStep) / w) * clipDur;
+                const i0 = Math.floor((t0 / clip.duration) * pLen);
+                const i1 = Math.max(i0, Math.floor((t1 / clip.duration) * pLen));
+                const raw = bucketMaxPeak(clip.peaks, i0, i1);
+                if (raw < 0.014 || volGain <= 0.001) continue; // Silence -> flat baseline only
+
+                // Apply visual Fade In / Fade Out envelope like CapCut
+                let envGain = 1.0;
+                const localSec = (px / w) * clipDur;
+                if (clip.fadeIn > 0.01 && localSec < clip.fadeIn) {
+                  envGain *= Math.max(0.05, localSec / clip.fadeIn);
+                }
+                if (clip.fadeOut > 0.01 && localSec > clipDur - clip.fadeOut) {
+                  envGain *= Math.max(0.05, (clipDur - localSec) / clip.fadeOut);
+                }
+
+                const norm = Math.pow(Math.min(1.0, raw / refMax), 0.78);
+                const bh = Math.min(waveMaxH, Math.max(2, norm * waveMaxH * volGain * envGain));
+                ctx.fillStyle = fillMain;
+                ctx.fillRect(x + px, waveBaseY - bh, 1.5, bh);
+                ctx.fillStyle = fillTop;
+                ctx.fillRect(x + px, waveBaseY - bh, 1.5, 1.2);
+              }
+            } else if (clip.peaksLoading && w > 95) {
+              ctx.fillStyle = "rgba(180, 195, 220, 0.55)";
+              ctx.font = "500 10px Segoe UI, sans-serif";
+              ctx.fillText("⏳ Đang đọc sóng âm...", x + 8, waveBaseY - 6);
+            } else if (clip.hasAudio === false && w > 85) {
+              ctx.fillStyle = "rgba(160, 168, 188, 0.55)";
+              ctx.font = "500 10px Segoe UI, sans-serif";
+              ctx.fillText("🔇 Không có âm thanh", x + 8, waveBaseY - 6);
             }
           }
 
@@ -3542,7 +3728,9 @@
 
   $("btn-insp-separate").addEventListener("click", () => {
     const f = findClipById(state.selectedClipId);
-    if (f) triggerSeparateForPath(f.clip.path);
+    if (f) {
+      triggerSeparateTarget(resolveTimelineTarget({ videoOnly: false, preferPath: f.clip.path, exactClip: f.clip }));
+    }
   });
 
   // Subtitle Inspector handlers

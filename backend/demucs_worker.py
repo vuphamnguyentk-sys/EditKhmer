@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from backend.config import (
     GPU_INFERENCE_LOCK,
@@ -125,6 +125,9 @@ class SeparationJob:
     device: str = "auto"  # "auto", "cuda", "cpu"
     chunk_duration: float = 300.0
     overlap: float = 4.0
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    timeline_start: float = 0.0
     total_duration: float = 0.0
     total_chunks: int = 0
     completed_chunks: list[int] = field(default_factory=list)
@@ -222,14 +225,23 @@ class DemucsManager:
         device: str = "auto",
         chunk_duration: float = 300.0,
         output_dir: str | None = None,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        timeline_start: float = 0.0,
     ) -> dict[str, Any]:
         src = Path(input_path)
         if not src.is_file():
             raise FileNotFoundError(f"Không tìm thấy file: {input_path}")
 
-        duration = probe_duration(src)
-        if duration <= 0:
+        file_duration = probe_duration(src)
+        if file_duration <= 0:
             raise ValueError("File audio không có dữ liệu hoặc thời lượng bằng 0.")
+
+        s_sec = max(0.0, min(file_duration, float(start_sec or 0.0)))
+        e_raw = float(end_sec or 0.0)
+        e_sec = min(file_duration, e_raw) if e_raw > s_sec + 0.05 else file_duration
+        duration = max(0.1, e_sec - s_sec)
+        tl_start = max(0.0, float(timeline_start or 0.0))
 
         if model == "mdx_vocal" and stems == "4stems":
             model = "htdemucs"
@@ -250,6 +262,9 @@ class DemucsManager:
             device=device,
             chunk_duration=chunk_duration,
             overlap=4.0,
+            start_sec=round(s_sec, 3),
+            end_sec=round(e_sec, 3),
+            timeline_start=round(tl_start, 3),
             total_duration=round(duration, 3),
             total_chunks=len(chunks),
             status="queued",
@@ -322,7 +337,13 @@ class DemucsManager:
         shutil.rmtree(job_dir, ignore_errors=True)
         return True
 
-    def _run_subprocess(self, job_id: str, cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:
+    def _run_subprocess(
+        self,
+        job_id: str,
+        cmd: list[str],
+        env: dict[str, str] | None = None,
+        on_line: Callable[[str], None] | None = None,
+    ) -> tuple[int, str]:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -344,6 +365,11 @@ class DemucsManager:
                 output_tail.append(clean)
                 if len(output_tail) > 25:
                     output_tail.pop(0)
+                if on_line is not None:
+                    try:
+                        on_line(clean)
+                    except Exception:
+                        pass
         code = proc.wait()
 
         with self._lock:
@@ -427,8 +453,9 @@ class DemucsManager:
 
                 # 1. Extract padded chunk as 44.1kHz stereo WAV (hybrid pre+post seek avoids 9h full decode)
                 chunk_wav = chunks_in_dir / f"chunk_{chunk.index:05d}.wav"
-                seek_pre = max(0.0, chunk.extract_start - 1.5)
-                seek_post = max(0.0, chunk.extract_start - seek_pre)
+                abs_extract_start = max(0.0, job.start_sec + chunk.extract_start)
+                seek_pre = max(0.0, abs_extract_start - 1.5)
+                seek_post = max(0.0, abs_extract_start - seek_pre)
                 extract_cmd = [
                     str(ffmpeg),
                     "-y",
@@ -503,7 +530,25 @@ class DemucsManager:
                         sep_cmd.extend(["-j", str(cpu_jobs)])
                     sep_cmd.append(str(chunk_wav))
 
-                code, out = self._run_subprocess(job_id, sep_cmd, env=env)
+                def _on_sep_line(clean_line: str) -> None:
+                    if clean_line.startswith("MDX_PROGRESS:"):
+                        try:
+                            sub_pct = max(0.0, min(100.0, float(clean_line.split(":", 1)[1].strip())))
+                        except ValueError:
+                            return
+                        with self._lock:
+                            done_c = len(job.completed_chunks)
+                            overall = ((done_c + sub_pct / 100.0) / max(1, job.total_chunks)) * 92.0
+                            job.progress = round(min(92.0, overall), 1)
+                            job.message = f"Đang tách đoạn {chunk.index + 1}/{job.total_chunks} ({sub_pct:.0f}%)..."
+                    elif "[MDX] Downloading" in clean_line:
+                        with self._lock:
+                            job.message = f"Đang tải model MDX-Net (~64 MB) cho đoạn {chunk.index + 1}/{job.total_chunks}..."
+                    elif "[MDX] Loading" in clean_line:
+                        with self._lock:
+                            job.message = f"Đang nạp MDX-Net cho đoạn {chunk.index + 1}/{job.total_chunks}..."
+
+                code, out = self._run_subprocess(job_id, sep_cmd, env=env, on_line=_on_sep_line)
                 if cancel_ev.is_set() or pause_ev.is_set():
                     chunk_wav.unlink(missing_ok=True)
                     break

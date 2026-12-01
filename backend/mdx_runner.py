@@ -226,6 +226,7 @@ def separate_file(
 
     cpu_threads = threads if threads > 0 else max(1, os.cpu_count() or 4)
     ov_cache = cache_dir or (model_path.parent / "ov_cache")
+    print("[MDX] Loading ONNX/OpenVINO session...", flush=True)
     sess = _create_session(model_path, device, cpu_threads, ov_cache)
     in_name = sess.get_inputs()[0].name
     out_name = sess.get_outputs()[0].name
@@ -241,6 +242,8 @@ def separate_file(
         wave_seg = stft.istft_chunk(spec_out, chunk_size)
         out_chunks.append(wave_seg[:, trim : trim + gen_size])
         pos += gen_size
+        pct = min(100.0, (min(pos, n_samples) / max(1, n_samples)) * 100.0)
+        print(f"MDX_PROGRESS:{pct:.1f}", flush=True)
 
     vocals_raw = np.concatenate(out_chunks, axis=1)[:, :n_samples]
     vocals = np.clip(vocals_raw * COMPENSATE, -1.0, 1.0)

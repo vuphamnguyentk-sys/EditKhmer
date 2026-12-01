@@ -136,47 +136,51 @@ def _find_managed_base_python() -> Path | None:
     return candidates[0] if candidates else None
 
 
+_VENV_REPAIR_LOCK = threading.Lock()
+
+
 def repair_portable_venv() -> bool:
     """Repair portable AI venv if EditKhmerData was moved/renamed so pyvenv.cfg matches current path."""
-    cfg_path = VENV_DIR / "pyvenv.cfg"
-    if not cfg_path.is_file():
-        return False
-    try:
-        lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return False
-
-    home_val = ""
-    for line in lines:
-        if line.strip().lower().startswith("home"):
-            _, _, rhs = line.partition("=")
-            home_val = rhs.strip()
-            break
-
-    py_exe_name = "python.exe" if IS_WINDOWS else "python"
-    if home_val:
-        home_dir = Path(home_val)
+    with _VENV_REPAIR_LOCK:
+        cfg_path = VENV_DIR / "pyvenv.cfg"
+        if not cfg_path.is_file():
+            return False
         try:
-            if home_dir.is_dir() and (home_dir / py_exe_name).is_file():
-                return True
+            lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
-            pass
+            return False
 
-    base_py = _find_managed_base_python()
-    if not base_py:
-        return False
+        home_val = ""
+        for line in lines:
+            if line.strip().lower().startswith("home"):
+                _, _, rhs = line.partition("=")
+                home_val = rhs.strip()
+                break
 
-    try:
-        proc = subprocess.run(
-            [str(base_py), "-m", "venv", "--upgrade", str(VENV_DIR)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            **hidden_subprocess_kwargs(),
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+        py_exe_name = "python.exe" if IS_WINDOWS else "python"
+        if home_val:
+            home_dir = Path(home_val)
+            try:
+                if home_dir.is_dir() and (home_dir / py_exe_name).is_file():
+                    return True
+            except OSError:
+                pass
+
+        base_py = _find_managed_base_python()
+        if not base_py:
+            return False
+
+        try:
+            proc = subprocess.run(
+                [str(base_py), "-m", "venv", "--upgrade", str(VENV_DIR)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                **hidden_subprocess_kwargs(),
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
 
 
 def get_ai_python_path() -> Path | None:

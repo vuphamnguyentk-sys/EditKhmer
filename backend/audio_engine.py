@@ -285,9 +285,12 @@ def generate_waveform_peaks(file_path: str | Path, target_points: int = 2400) ->
 
         rc = proc.wait()
         err_t.join(timeout=1.5)
+        has_audio = bool(peaks and max(peaks) >= 0.005)
         if rc != 0 and not peaks:
             err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-            if err_msg:
+            if "does not contain any stream" in err_msg.lower() or "output file does not contain" in err_msg.lower():
+                has_audio = False
+            elif err_msg:
                 raise RuntimeError(f"Lỗi đọc sóng âm: {err_msg[-240:]}")
 
         result = {
@@ -295,6 +298,7 @@ def generate_waveform_peaks(file_path: str | Path, target_points: int = 2400) ->
             "name": src.name,
             "duration": round(duration, 3),
             "peaks": peaks or [0.0],
+            "has_audio": has_audio,
         }
         try:
             with open(cache_file, "w", encoding="utf-8") as f:

@@ -289,6 +289,11 @@ class TestVocalForgeCore(unittest.TestCase):
                 self.assertEqual(j2["model"], "mdx_vocal")
                 j4 = mgr.create_job(str(wav), model="mdx_vocal", stems="4stems")
                 self.assertEqual(j4["model"], "htdemucs")
+                js = mgr.create_job(str(wav), model="mdx_vocal", start_sec=10.0, end_sec=30.0, timeline_start=5.0)
+                self.assertAlmostEqual(js["start_sec"], 10.0, places=3)
+                self.assertAlmostEqual(js["end_sec"], 30.0, places=3)
+                self.assertAlmostEqual(js["timeline_start"], 5.0, places=3)
+                self.assertAlmostEqual(js["total_duration"], 20.0, places=3)
 
     def test_whisper_worker_and_env_separation(self) -> None:
         import tempfile

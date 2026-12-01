@@ -51,6 +51,9 @@ class CreateJobRequest(BaseModel):
     device: str = "auto"
     chunk_duration: float = Field(default=300.0, ge=30.0, le=1200.0)
     output_dir: str | None = None
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    timeline_start: float = 0.0
 
 
 class ExportRequest(BaseModel):
@@ -151,6 +154,9 @@ def api_create_job(req: CreateJobRequest) -> dict[str, Any]:
             device=req.device,
             chunk_duration=req.chunk_duration,
             output_dir=req.output_dir,
+            start_sec=req.start_sec,
+            end_sec=req.end_sec,
+            timeline_start=req.timeline_start,
         )
         return {"job": job}
     except Exception as exc:
