@@ -1162,6 +1162,35 @@ kbd {
 }
 .val-cyan { color: var(--cyan); font-weight: 700; }
 .insp-group input[type="range"] { width: 100%; accent-color: var(--cyan); }
+.insp-speed-right { display: flex; align-items: center; gap: 6px; }
+.insp-speed-num {
+  width: 56px;
+  padding: 2px 5px;
+  font-size: 11px;
+  text-align: right;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+}
+.insp-speed-presets {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  margin-top: 4px;
+}
+.insp-speed-btn {
+  padding: 3px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.insp-speed-btn:hover { border-color: var(--cyan); color: var(--text); }
+.insp-speed-btn.active { background: rgba(0, 210, 211, 0.18); border-color: var(--cyan); color: var(--cyan); }
 
 .insp-group-inline {
   display: flex;

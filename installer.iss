@@ -1,7 +1,7 @@
 [Setup]
 AppId={{7D5B9E4A-2C8E-4E9F-9B61-1B83E3A02026}
 AppName=EditKhmer
-AppVersion=1.1.1
+AppVersion=1.1.2
 AppPublisher=EditKhmer
 DefaultDirName={localappdata}\Programs\EditKhmer
 DefaultGroupName=EditKhmer

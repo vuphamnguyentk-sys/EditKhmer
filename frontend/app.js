@@ -868,7 +868,7 @@
           forceNewTrack: opts.forceNewTrack,
         });
         if (runningOffset != null && added) {
-          runningOffset = round3(added.startTime + (added.trimEnd - added.trimStart));
+          runningOffset = round3(added.startTime + getClipTimelineDuration(added));
         }
       }
     }
@@ -1952,10 +1952,21 @@
     return tr;
   }
 
+  function getClipSpeed(clip) {
+    const s = Number(clip && clip.speed);
+    if (!Number.isFinite(s) || s <= 0) return 1.0;
+    return Math.max(0.25, Math.min(8.0, Math.round(s * 100) / 100));
+  }
+
+  function getClipTimelineDuration(clip) {
+    const srcDur = Math.max(0.05, (clip.trimEnd || 0) - (clip.trimStart || 0));
+    return Math.max(0.05, srcDur / getClipSpeed(clip));
+  }
+
   function getTrackEnd(track) {
     let end = 0;
     for (const c of track.clips) {
-      const ce = c.startTime + (c.trimEnd - c.trimStart);
+      const ce = c.startTime + getClipTimelineDuration(c);
       if (ce > end) end = ce;
     }
     return round3(end);
@@ -1995,6 +2006,7 @@
       startTime: Math.max(0, round3(startAt)),
       trimStart: 0,
       trimEnd: item.duration,
+      speed: 1.0,
       volume: 1.0,
       fadeIn: 0,
       fadeOut: 0,
@@ -2032,7 +2044,7 @@
     let maxT = 0;
     for (const tr of state.tracks) {
       for (const c of tr.clips) {
-        const end = c.startTime + (c.trimEnd - c.trimStart);
+        const end = c.startTime + getClipTimelineDuration(c);
         if (end > maxT) maxT = end;
       }
     }
@@ -2065,7 +2077,7 @@
     for (const tr of state.tracks) {
       for (let i = 0; i < tr.clips.length; i++) {
         const c = tr.clips[i];
-        const end = c.startTime + (c.trimEnd - c.trimStart);
+        const end = c.startTime + getClipTimelineDuration(c);
         if (state.playhead > c.startTime && state.playhead < end) {
           return { track: tr, clip: c, index: i };
         }
@@ -2265,12 +2277,13 @@
     const found = findTargetClipForCut();
     if (!found) return toast("Chọn 1 clip và đặt vạch đỏ bên trong clip rồi bấm Tách (Ctrl+B / S).");
     const { track, clip, index } = found;
-    const clipEnd = clip.startTime + (clip.trimEnd - clip.trimStart);
+    const spd = getClipSpeed(clip);
+    const clipEnd = clip.startTime + getClipTimelineDuration(clip);
     if (state.playhead <= clip.startTime + 0.05 || state.playhead >= clipEnd - 0.05) {
       return toast("Đặt vạch đỏ nằm trong đoạn cần tách.");
     }
     pushHistory();
-    const splitPt = round3(clip.trimStart + (state.playhead - clip.startTime));
+    const splitPt = round3(clip.trimStart + (state.playhead - clip.startTime) * spd);
     const rightHalf = {
       ...clip,
       id: uid(),
@@ -2316,13 +2329,14 @@
     const found = findTargetClipForCut();
     if (!found) return toast("Chọn clip và đặt vạch đỏ bên trong clip để cắt bỏ bên trái (I).");
     const { track, clip } = found;
-    const clipEnd = clip.startTime + (clip.trimEnd - clip.trimStart);
+    const spd = getClipSpeed(clip);
+    const clipEnd = clip.startTime + getClipTimelineDuration(clip);
     if (state.playhead <= clip.startTime + 0.05 || state.playhead >= clipEnd - 0.05) {
       return toast("Đặt vạch đỏ nằm bên trong clip rồi bấm I để cắt bỏ bên trái.");
     }
     pushHistory();
     const delta = state.playhead - clip.startTime;
-    clip.trimStart = round3(clip.trimStart + delta);
+    clip.trimStart = round3(clip.trimStart + delta * spd);
     clip.startTime = round3(state.playhead);
     state.selectedClipId = clip.id;
     state.selectedTrackId = track.id;
@@ -2359,13 +2373,14 @@
     const found = findTargetClipForCut();
     if (!found) return toast("Chọn clip và đặt vạch đỏ bên trong clip để cắt bỏ bên phải (O).");
     const { track, clip } = found;
-    const clipEnd = clip.startTime + (clip.trimEnd - clip.trimStart);
+    const spd = getClipSpeed(clip);
+    const clipEnd = clip.startTime + getClipTimelineDuration(clip);
     if (state.playhead <= clip.startTime + 0.05 || state.playhead >= clipEnd - 0.05) {
       return toast("Đặt vạch đỏ nằm bên trong clip rồi bấm O để cắt bỏ bên phải.");
     }
     pushHistory();
     const keepDur = state.playhead - clip.startTime;
-    clip.trimEnd = round3(clip.trimStart + keepDur);
+    clip.trimEnd = round3(clip.trimStart + keepDur * spd);
     state.selectedClipId = clip.id;
     state.selectedTrackId = track.id;
     afterTimelineMutated();
@@ -2401,7 +2416,7 @@
     if (!found) return;
     pushHistory();
     const { track, clip } = found;
-    const dur = clip.trimEnd - clip.trimStart;
+    const dur = getClipTimelineDuration(clip);
     const copy = { ...clip, id: uid(), startTime: round3(clip.startTime + dur + 0.1) };
     track.clips.push(copy);
     state.selectedClipId = copy.id;
@@ -2566,7 +2581,7 @@
       const placements = items.map((it) => ({
         item: it,
         destTrack: resolveDestTrack(it),
-        dur: Math.max(0.05, it.clip.trimEnd - it.clip.trimStart),
+        dur: getClipTimelineDuration(it.clip),
       }));
 
       let baseStart = round3(Math.max(0, state.playhead));
@@ -2574,7 +2589,7 @@
         const s = baseStart + p.item.relStart;
         return hasTimeOverlap(
           p.destTrack.clips,
-          (c) => [c.startTime, c.startTime + (c.trimEnd - c.trimStart)],
+          (c) => [c.startTime, c.startTime + getClipTimelineDuration(c)],
           s,
           s + p.dur
         );
@@ -2800,7 +2815,9 @@
         ctx.stroke();
 
         for (const clip of tr.clips) {
-          const clipDur = Math.max(0.05, clip.trimEnd - clip.trimStart);
+          const clipSpeed = getClipSpeed(clip);
+          const srcDur = Math.max(0.05, clip.trimEnd - clip.trimStart);
+          const clipDur = getClipTimelineDuration(clip);
           const x = clip.startTime * state.pxPerSec;
           const w = Math.max(8, clipDur * state.pxPerSec);
           if (x + w < scrollLeft - 20 || x > scrollLeft + viewW + 20) continue;
@@ -2836,8 +2853,8 @@
               const fillTop = tr.muted ? "rgba(148, 156, 176, 0.65)" : "#e0fefe";
 
               for (let px = visStart; px < visEnd; px += barStep) {
-                const t0 = clip.trimStart + (px / w) * clipDur;
-                const t1 = clip.trimStart + ((px + barStep) / w) * clipDur;
+                const t0 = clip.trimStart + (px / w) * srcDur;
+                const t1 = clip.trimStart + ((px + barStep) / w) * srcDur;
                 const i0 = Math.floor((t0 / clip.duration) * pLen);
                 const i1 = Math.max(i0, Math.floor((t1 / clip.duration) * pLen));
                 const raw = bucketMaxPeak(clip.peaks, i0, i1);
@@ -2879,9 +2896,21 @@
           ctx.beginPath();
           ctx.rect(x + 6, cy + 2, Math.max(0, w - 12), 15);
           ctx.clip();
+          let labelX = x + 7;
+          if (Math.abs(clipSpeed - 1.0) > 0.005) {
+            const badge = `${Number(clipSpeed.toFixed(2))}x`;
+            ctx.font = "700 10px Segoe UI, sans-serif";
+            const bw = ctx.measureText(badge).width + 8;
+            ctx.fillStyle = "rgba(0, 210, 211, 0.24)";
+            roundRect(ctx, labelX, cy + 3, bw, 13, 3);
+            ctx.fill();
+            ctx.fillStyle = "#5ef2f2";
+            ctx.fillText(badge, labelX + 4, cy + 13);
+            labelX += bw + 5;
+          }
           ctx.fillStyle = "#f1f3f8";
           ctx.font = "600 11px Segoe UI, sans-serif";
-          ctx.fillText(clip.name, x + 7, cy + 13);
+          ctx.fillText(clip.name, labelX, cy + 13);
           ctx.restore();
         }
       } else if (row.kind === "new-track-slot" || row.kind === "new-overlay-slot") {
@@ -3065,7 +3094,7 @@
     for (const tr of state.tracks) {
       for (const c of tr.clips) {
         if (ignoreIdsSet && ignoreIdsSet.has(c.id)) continue;
-        candidates.push(c.startTime, c.startTime + (c.trimEnd - c.trimStart));
+        candidates.push(c.startTime, c.startTime + getClipTimelineDuration(c));
       }
     }
     for (const ov of state.stageOverlays) {
@@ -3158,7 +3187,7 @@
       const track = row.track;
       for (let i = track.clips.length - 1; i >= 0; i--) {
         const clip = track.clips[i];
-        const w = Math.max(8, (clip.trimEnd - clip.trimStart) * state.pxPerSec);
+        const w = Math.max(8, getClipTimelineDuration(clip) * state.pxPerSec);
         const x = clip.startTime * state.pxPerSec;
         if (canvasX >= x - 4 && canvasX <= x + w + 4) {
           if (canvasX <= x + HANDLE_PX) return { track, clip, zone: "trim-left" };
@@ -3329,7 +3358,7 @@
         if (yBot < minY || yTop > maxY) return;
         for (const c of row.track.clips) {
           const cx1 = c.startTime * state.pxPerSec;
-          const cx2 = cx1 + Math.max(8, (c.trimEnd - c.trimStart) * state.pxPerSec);
+          const cx2 = cx1 + Math.max(8, getClipTimelineDuration(c) * state.pxPerSec);
           if (!(cx2 < minX || cx1 > maxX)) {
             state.selectedClipIds.add(c.id);
           }
@@ -3438,7 +3467,7 @@
     const c = state.drag.clip;
 
     if (state.drag.mode === "move") {
-      const clipDur = Math.max(0.05, c.trimEnd - c.trimStart);
+      const clipDur = getClipTimelineDuration(c);
       const rawStart = Math.max(0, state.drag.origStartTime + dxSec);
       const movingIds = new Set(state.drag.groupEntries.map((g) => g.clip.id));
       const snap = snapInterval(rawStart, clipDur, movingIds);
@@ -3474,19 +3503,22 @@
         state.dropPreview = null;
       }
     } else if (state.drag.mode === "trim-left") {
-      const maxDelta = state.drag.origTrimEnd - state.drag.origTrimStart - 0.1;
-      const minDelta = -Math.min(state.drag.origTrimStart, state.drag.origStartTime);
+      const spd = getClipSpeed(c);
+      const maxDelta = (state.drag.origTrimEnd - state.drag.origTrimStart) / spd - 0.1;
+      const minDelta = -Math.min(state.drag.origTrimStart / spd, state.drag.origStartTime);
       const clamped = Math.max(minDelta, Math.min(maxDelta, dxSec));
       const snap = snapPoint(state.drag.origStartTime + clamped, new Set([c.id]));
       const snappedDelta = Math.max(minDelta, Math.min(maxDelta, snap.start - state.drag.origStartTime));
-      c.trimStart = round3(state.drag.origTrimStart + snappedDelta);
+      c.trimStart = round3(state.drag.origTrimStart + snappedDelta * spd);
       c.startTime = round3(state.drag.origStartTime + snappedDelta);
       state.snapGuideSec = snap.guideSec;
     } else if (state.drag.mode === "trim-right") {
-      const rawEnd = state.drag.origStartTime + (state.drag.origTrimEnd - state.drag.origTrimStart) + dxSec;
+      const spd = getClipSpeed(c);
+      const origTimelineDur = (state.drag.origTrimEnd - state.drag.origTrimStart) / spd;
+      const rawEnd = state.drag.origStartTime + origTimelineDur + dxSec;
       const snap = snapPoint(rawEnd, new Set([c.id]));
       const targetDur = snap.start - c.startTime;
-      c.trimEnd = round3(Math.max(c.trimStart + 0.1, Math.min(c.duration, c.trimStart + targetDur)));
+      c.trimEnd = round3(Math.max(c.trimStart + 0.05 * spd, Math.min(c.duration, c.trimStart + targetDur * spd)));
       state.snapGuideSec = snap.guideSec;
     }
     updateInspector();
@@ -3678,16 +3710,57 @@
     if (!found) return;
 
     const c = found.clip;
+    const spd = getClipSpeed(c);
+    const tlDur = getClipTimelineDuration(c);
+    const srcDur = Math.max(0.05, c.trimEnd - c.trimStart);
     $("insp-name").textContent = c.name;
     $("insp-volume").value = String(Math.round(c.volume * 100));
     $("insp-vol-val").textContent = `${Math.round(c.volume * 100)}%`;
+    $("insp-speed").value = String(Math.min(4, Math.max(0.25, spd)));
+    $("insp-speed-val").textContent = `${spd.toFixed(2)}x`;
+    if (document.activeElement !== $("insp-speed-num")) {
+      $("insp-speed-num").value = spd.toFixed(2);
+    }
+    document.querySelectorAll("#insp-speed-presets .insp-speed-btn").forEach((btn) => {
+      const v = Number(btn.dataset.speed);
+      btn.classList.toggle("active", Math.abs(v - spd) < 0.01);
+    });
     $("insp-fade-in").value = String(c.fadeIn);
     $("insp-fi-val").textContent = `${c.fadeIn.toFixed(1)}s`;
     $("insp-fade-out").value = String(c.fadeOut);
     $("insp-fo-val").textContent = `${c.fadeOut.toFixed(1)}s`;
     $("insp-start").value = c.startTime.toFixed(2);
-    $("insp-duration").textContent = `Độ dài: ${formatTime(c.trimEnd - c.trimStart, true)}`;
+    $("insp-duration").textContent =
+      Math.abs(spd - 1.0) > 0.005
+        ? `Độ dài: ${formatTime(tlDur, true)} (gốc ${formatTime(srcDur, true)})`
+        : `Độ dài: ${formatTime(tlDur, true)}`;
   }
+
+  function applySelectedClipSpeed(rawSpeed, recordHistory = false) {
+    const f = findClipById(state.selectedClipId);
+    if (!f) return;
+    const next = Math.max(0.25, Math.min(4.0, Math.round((Number(rawSpeed) || 1) * 100) / 100));
+    if (recordHistory) pushHistory();
+    f.clip.speed = next;
+    const entry = state.audioPool.get(f.clip.id);
+    if (entry && entry.audio) {
+      try {
+        entry.audio.playbackRate = next;
+      } catch (_) {}
+    }
+    updateInspector();
+    updateProjectSummary();
+    syncStageVideo(state.isPlaying);
+    renderTimeline();
+    scheduleSaveWorkspace();
+  }
+
+  $("insp-speed").addEventListener("mousedown", () => pushHistory());
+  $("insp-speed").addEventListener("input", (e) => applySelectedClipSpeed(e.target.value, false));
+  $("insp-speed-num").addEventListener("change", (e) => applySelectedClipSpeed(e.target.value, true));
+  document.querySelectorAll("#insp-speed-presets .insp-speed-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applySelectedClipSpeed(btn.dataset.speed, true));
+  });
 
   $("insp-volume").addEventListener("mousedown", () => pushHistory());
   $("insp-volume").addEventListener("input", (e) => {
@@ -3919,7 +3992,7 @@
   function computeClipGainWithFade(track, clip, playheadSec) {
     if (!isTrackAudible(track)) return 0;
     let g = track.volume * clip.volume;
-    const clipDur = Math.max(0.05, clip.trimEnd - clip.trimStart);
+    const clipDur = getClipTimelineDuration(clip);
     const localT = playheadSec - clip.startTime;
     if (clip.fadeIn > 0.01) {
       const fi = Math.min(clip.fadeIn, clipDur / 2);
@@ -4032,14 +4105,15 @@
       const audible = isTrackAudible(tr);
       for (const clip of tr.clips) {
         const clipStart = clip.startTime;
-        const clipEnd = clip.startTime + (clip.trimEnd - clip.trimStart);
+        const clipSpeed = getClipSpeed(clip);
+        const clipEnd = clip.startTime + getClipTimelineDuration(clip);
         if (clipEnd > state.playhead) anyActiveOrFuture = true;
 
         const inside = state.playhead >= clipStart && state.playhead < clipEnd;
         let entry = state.audioPool.get(clip.id);
 
         if (inside) {
-          const desired = clip.trimStart + (state.playhead - clipStart);
+          const desired = clip.trimStart + (state.playhead - clipStart) * clipSpeed;
           if (audible && clip.peaks && clip.peaks.length && clip.duration > 0) {
             const pIdx = Math.min(clip.peaks.length - 1, Math.floor((desired / clip.duration) * clip.peaks.length));
             peakEnergy = Math.max(peakEnergy, clip.peaks[pIdx] * tr.volume * clip.volume);
@@ -4049,6 +4123,9 @@
             const audio = new Audio(`/api/audio/stream?path=${encodeURIComponent(clip.path)}`);
             audio.preload = "auto";
             audio.crossOrigin = "anonymous";
+            audio.preservesPitch = true;
+            audio.webkitPreservesPitch = true;
+            audio.playbackRate = clipSpeed;
             let sourceNode = null;
             let gainNode = null;
             const ctx = ensureAudioContext();
@@ -4064,7 +4141,11 @@
             applyEntryGain(entry, 0);
 
             const seekAndPlay = () => {
-              const liveDesired = clip.trimStart + (state.playhead - clipStart);
+              const liveSpd = getClipSpeed(clip);
+              const liveDesired = clip.trimStart + (state.playhead - clipStart) * liveSpd;
+              try {
+                audio.playbackRate = liveSpd;
+              } catch (_) {}
               if (liveDesired > 0.05 && Math.abs((audio.currentTime || 0) - liveDesired) > 0.08) {
                 try {
                   audio.currentTime = liveDesired;
@@ -4084,8 +4165,14 @@
 
             state.audioPool.set(clip.id, entry);
           } else {
+            if (Math.abs((entry.audio.playbackRate || 1) - clipSpeed) > 0.005) {
+              try {
+                entry.audio.playbackRate = clipSpeed;
+              } catch (_) {}
+            }
             applyEntryGain(entry, computeClipGainWithFade(tr, clip, state.playhead));
-            if (!entry.seeking && Math.abs(entry.audio.currentTime - desired) > 0.35 && entry.audio.readyState >= 2) {
+            const driftTol = Math.max(0.35, 0.25 * clipSpeed);
+            if (!entry.seeking && Math.abs(entry.audio.currentTime - desired) > driftTol && entry.audio.readyState >= 2) {
               entry.audio.currentTime = desired;
             }
           }
@@ -4261,6 +4348,7 @@
       startTime: c.startTime,
       trimStart: c.trimStart,
       trimEnd: c.trimEnd,
+      speed: getClipSpeed(c),
       volume: round3(tr.volume * c.volume),
       fadeIn: c.fadeIn,
       fadeOut: c.fadeOut,
@@ -4338,6 +4426,7 @@
               startTime: c.startTime,
               trimStart: c.trimStart,
               trimEnd: c.trimEnd,
+              speed: getClipSpeed(c),
             });
           }
         }
@@ -4636,9 +4725,10 @@
     for (const tr of state.tracks) {
       for (const c of tr.clips) {
         if (!isVideoPath(c.path)) continue;
-        const end = c.startTime + (c.trimEnd - c.trimStart);
+        const spd = getClipSpeed(c);
+        const end = c.startTime + getClipTimelineDuration(c);
         if (sec >= c.startTime && sec < end) {
-          return { clip: c, videoTime: c.trimStart + (sec - c.startTime) };
+          return { clip: c, videoTime: c.trimStart + (sec - c.startTime) * spd, speed: spd };
         }
       }
     }
@@ -4661,13 +4751,21 @@
     vidEl.style.visibility = "visible";
 
     const desiredTime = hit ? hit.videoTime : state.playhead;
+    const desiredSpeed = hit ? hit.speed : 1.0;
     if (hit && vidEl.dataset.srcPath !== hit.clip.path) {
       setStageVideoSource(hit.clip.path);
     }
 
+    if (Math.abs((vidEl.playbackRate || 1) - desiredSpeed) > 0.005) {
+      try {
+        vidEl.playbackRate = desiredSpeed;
+      } catch (_) {}
+    }
+
     if (vidEl.readyState >= 1) {
       const drift = Math.abs((vidEl.currentTime || 0) - desiredTime);
-      if (drift > (isPlayingNow ? 0.35 : 0.04)) {
+      const driftTol = isPlayingNow ? Math.max(0.35, 0.25 * desiredSpeed) : 0.04;
+      if (drift > driftTol) {
         try {
           vidEl.currentTime = Math.max(0, desiredTime);
         } catch (_) {}
@@ -5284,7 +5382,7 @@
     let maxAudioEnd = 0;
     for (const tr of state.tracks) {
       for (const c of tr.clips) {
-        maxAudioEnd = Math.max(maxAudioEnd, c.startTime + (c.trimEnd - c.trimStart));
+        maxAudioEnd = Math.max(maxAudioEnd, c.startTime + getClipTimelineDuration(c));
       }
     }
     ov.duration = round3(Math.max(10, maxAudioEnd));

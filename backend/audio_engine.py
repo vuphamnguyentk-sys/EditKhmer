@@ -319,6 +319,24 @@ def generate_waveform_peaks(file_path: str | Path, target_points: int = 4000) ->
                     ev.set()
 
 
+def _build_atempo_filters(speed: float) -> list[str]:
+    """Build valid FFmpeg atempo filter chain supporting any speed in [0.25, 8.0]."""
+    spd = max(0.25, min(8.0, float(speed)))
+    if abs(spd - 1.0) <= 0.001:
+        return []
+    filters: list[str] = []
+    rem = spd
+    while rem > 2.0 + 1e-6:
+        filters.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5 - 1e-6:
+        filters.append("atempo=0.5")
+        rem /= 0.5
+    if abs(rem - 1.0) > 0.001:
+        filters.append(f"atempo={rem:.4f}")
+    return filters
+
+
 def _build_audio_mix_graph(
     clips: list[dict[str, Any]],
     inputs: list[str],
@@ -342,19 +360,21 @@ def _build_audio_mix_graph(
         start_time = max(0.0, float(clip.get("startTime", 0.0)))
         trim_start = max(0.0, float(clip.get("trimStart", 0.0)))
         trim_end = float(clip.get("trimEnd", 0.0))
+        speed = max(0.25, min(8.0, float(clip.get("speed", 1.0))))
         volume = max(0.0, min(3.0, float(clip.get("volume", 1.0))))
         fade_in = max(0.0, float(clip.get("fadeIn", 0.0)))
         fade_out = max(0.0, float(clip.get("fadeOut", 0.0)))
 
-        clip_dur = max(0.05, trim_end - trim_start)
+        src_dur = max(0.05, trim_end - trim_start)
+        clip_dur = max(0.05, src_dur / speed)
         max_end_time = max(max_end_time, start_time + clip_dur)
 
         # Fast input seek for deep cuts (>30s) in multi-hour media while preserving exact trim for short trims
         if trim_start > 30.0:
             seek_pre = trim_start - 0.5
             local_start = 0.5
-            local_end = local_start + clip_dur
-            inputs.extend(["-ss", f"{seek_pre:.4f}", "-t", f"{clip_dur + 1.0:.4f}", "-i", src])
+            local_end = local_start + src_dur
+            inputs.extend(["-ss", f"{seek_pre:.4f}", "-t", f"{src_dur + 1.0:.4f}", "-i", src])
         else:
             local_start = trim_start
             local_end = trim_end
@@ -363,8 +383,12 @@ def _build_audio_mix_graph(
         chain: list[str] = [
             f"atrim=start={local_start:.4f}:end={local_end:.4f}",
             "asetpts=PTS-STARTPTS",
-            "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
         ]
+        atempo_filters = _build_atempo_filters(speed)
+        if atempo_filters:
+            chain.extend(atempo_filters)
+            chain.append("asetpts=PTS-STARTPTS")
+        chain.append("aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo")
         if fade_in > 0.01:
             fi = min(fade_in, clip_dur / 2.0)
             chain.append(f"afade=t=in:st=0:d={fi:.4f}")
@@ -723,9 +747,11 @@ class ExportManager:
                 st0 = float(vc0.get("startTime", 0.0))
                 ts0 = float(vc0.get("trimStart", 0.0))
                 te0 = float(vc0.get("trimEnd", vid_dur))
+                sp0 = max(0.25, min(8.0, float(vc0.get("speed", 1.0))))
                 if (
                     abs(st0) > 0.08
                     or ts0 > 0.08
+                    or abs(sp0 - 1.0) > 0.001
                     or (vid_dur > 0.5 and te0 < vid_dur - 0.25)
                     or Path(vc0["path"]).resolve() != vid.resolve()
                 ):
@@ -793,29 +819,32 @@ class ExportManager:
 
                     ts = max(0.0, float(vc.get("trimStart", 0.0)))
                     te = float(vc.get("trimEnd", ts + 1.0))
-                    seg_dur = max(0.05, te - ts)
+                    v_speed = max(0.25, min(8.0, float(vc.get("speed", 1.0))))
+                    src_dur = max(0.05, te - ts)
+                    out_dur = max(0.05, src_dur / v_speed)
                     v_in_idx = next_input_idx
                     next_input_idx += 1
 
                     if ts > 30.0:
                         seek_pre = ts - 0.5
                         loc_s = 0.5
-                        loc_e = loc_s + seg_dur
-                        inputs.extend(["-ss", f"{seek_pre:.4f}", "-t", f"{seg_dur + 1.0:.4f}", "-i", str(vc["path"])])
+                        loc_e = loc_s + src_dur
+                        inputs.extend(["-ss", f"{seek_pre:.4f}", "-t", f"{src_dur + 1.0:.4f}", "-i", str(vc["path"])])
                     else:
                         loc_s = ts
                         loc_e = te
                         inputs.extend(["-i", str(vc["path"])])
 
                     c_lbl = f"vseg{s_i}"
+                    pts_expr = f"(PTS-STARTPTS)/{v_speed:.6f}" if abs(v_speed - 1.0) > 0.001 else "PTS-STARTPTS"
                     filter_parts.append(
-                        f"[{v_in_idx}:v]trim=start={loc_s:.4f}:end={loc_e:.4f},setpts=PTS-STARTPTS,"
+                        f"[{v_in_idx}:v]trim=start={loc_s:.4f}:end={loc_e:.4f},setpts={pts_expr},"
                         f"fps={target_fps_val:.3f},"
                         f"scale={src_w}:{src_h}:force_original_aspect_ratio=decrease,"
                         f"pad={src_w}:{src_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[{c_lbl}]"
                     )
                     concat_labels.append(f"[{c_lbl}]")
-                    cursor += seg_dur
+                    cursor += out_dur
 
                 if max_end_time > cursor + 0.08:
                     tail_gap = max_end_time - cursor

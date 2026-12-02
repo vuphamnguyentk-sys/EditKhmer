@@ -510,6 +510,83 @@ class TestVocalForgeCore(unittest.TestCase):
                 self.assertGreater(max(res2["peaks"]), 0.4)
                 self.assertEqual(min(res2["peaks"]), 0.0)
 
+    def test_clip_speed_audio_and_video_export(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from backend.audio_engine import _build_atempo_filters, export_manager
+
+        self.assertEqual(_build_atempo_filters(1.0), [])
+        self.assertEqual(_build_atempo_filters(0.25), ["atempo=0.5", "atempo=0.5000"])
+        self.assertEqual(_build_atempo_filters(3.0), ["atempo=2.0", "atempo=1.5000"])
+
+        # Audio: 20s source at 2x speed -> 10s output duration & fade-out anchored to 10s
+        cmd, est = build_export_command(
+            [
+                {
+                    "path": "a.wav",
+                    "startTime": 0.0,
+                    "trimStart": 0.0,
+                    "trimEnd": 20.0,
+                    "speed": 2.0,
+                    "volume": 1.0,
+                    "fadeIn": 0.0,
+                    "fadeOut": 2.0,
+                }
+            ],
+            output_path="out.mp3",
+            output_format="mp3",
+        )
+        self.assertAlmostEqual(est, 10.0, places=3)
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("atempo=2.0", fc)
+        self.assertIn("afade=t=out:st=8.0000:d=2.0000", fc)
+
+        # Video: 20s source at 2x speed -> triggers timeline re-encode with setpts=(PTS-STARTPTS)/2.000000
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = Path(tmp) / "clip.mp4"
+            vid.write_bytes(b"fake")
+            out_mp4 = Path(tmp) / "out.mp4"
+            captured: dict[str, object] = {}
+
+            def _fake_run(task, c_list, dur):
+                captured["cmd"] = c_list
+                captured["dur"] = dur
+
+            with patch("backend.audio_engine.get_ffmpeg_path", return_value=Path("ffmpeg")), \
+                 patch("backend.audio_engine.probe_duration", return_value=20.0), \
+                 patch("backend.audio_engine.probe_video_info", return_value={"width": 1280, "height": 720, "fps": 30.0}), \
+                 patch("backend.audio_engine._detect_best_video_encoder", return_value=("CPU", ["-c:v", "libx264"])), \
+                 patch.object(export_manager, "_run_export", side_effect=_fake_run):
+                export_manager.start_video_export(
+                    video_source_path=vid,
+                    clips=[
+                        {
+                            "path": str(vid),
+                            "startTime": 0.0,
+                            "trimStart": 0.0,
+                            "trimEnd": 20.0,
+                            "speed": 2.0,
+                            "volume": 1.0,
+                        }
+                    ],
+                    output_path=out_mp4,
+                    video_clips=[
+                        {
+                            "path": str(vid),
+                            "startTime": 0.0,
+                            "trimStart": 0.0,
+                            "trimEnd": 20.0,
+                            "speed": 2.0,
+                        }
+                    ],
+                )
+            v_cmd = captured["cmd"]
+            assert isinstance(v_cmd, list)
+            v_fc = v_cmd[v_cmd.index("-filter_complex") + 1]
+            self.assertIn("setpts=(PTS-STARTPTS)/2.000000", v_fc)
+            self.assertAlmostEqual(float(captured["dur"]), 10.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

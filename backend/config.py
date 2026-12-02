@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "EditKhmer"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 IS_WINDOWS = sys.platform == "win32"
 IS_FROZEN = getattr(sys, "frozen", False)
