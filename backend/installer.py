@@ -24,6 +24,7 @@ from backend.config import (
     MODELS_DIR,
     RUNTIME_DIR,
     VENV_DIR,
+    _find_managed_base_python,
     detect_cpu_vendor,
     detect_nvidia_gpu,
     get_ai_env_vars,
@@ -32,16 +33,15 @@ from backend.config import (
     get_ffprobe_path,
     get_uv_path,
     hidden_subprocess_kwargs,
+    repair_portable_venv,
 )
 
-# Official download URLs (8.0.1 / 7.1.1 support NVENC on broad NVIDIA driver versions 550–610+)
-FFMPEG_WIN_URL = (
-    "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/"
-    "ffmpeg-8.0.1-essentials_build.zip"
-)
-FFMPEG_WIN_FALLBACK_URL = (
-    "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/"
-    "ffmpeg-7.1.1-essentials_build.zip"
+# Official download URLs (GitHub Releases first for high reliability across all regions)
+FFMPEG_WIN_URL = "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip"
+FFMPEG_WIN_FALLBACK_URL = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
+FFMPEG_WIN_FALLBACK2_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+    "ffmpeg-master-latest-win64-gpl.zip"
 )
 UV_WIN_URL = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
 UV_LINUX_URL = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz"
@@ -327,11 +327,11 @@ class EnvironmentInstaller:
         assert last_exc is not None
         raise last_exc
 
-    def _system_ffmpeg_supports_nvenc(self, ffmpeg: Path) -> bool:
+    def _system_ffmpeg_supports_nvenc(self, ffmpeg_path: Path) -> bool:
         try:
             proc = subprocess.run(
                 [
-                    str(ffmpeg),
+                    str(ffmpeg_path),
                     "-hide_banner",
                     "-loglevel",
                     "error",
@@ -364,19 +364,19 @@ class EnvironmentInstaller:
     def _install_ffmpeg(self) -> None:
         existing_ff = get_ffmpeg_path()
         existing_fp = get_ffprobe_path()
+        local_ff = BIN_DIR / ("ffmpeg.exe" if IS_WINDOWS else "ffmpeg")
         if existing_ff and existing_fp:
-            local_ready = (BIN_DIR / ("ffmpeg.exe" if IS_WINDOWS else "ffmpeg")).is_file()
-            needs_nvenc_fix = (
+            if (
                 IS_WINDOWS
-                and not local_ready
-                and bool(detect_nvidia_gpu().get("has_gpu"))
+                and not local_ff.is_file()
+                and detect_nvidia_gpu().get("has_gpu")
                 and not self._system_ffmpeg_supports_nvenc(existing_ff)
-            )
-            if not needs_nvenc_fix:
+            ):
+                self.state.log("FFmpeg hệ thống không tương thích NVENC GPU hiện tại — tải bản tương thích vào bin...")
+            else:
                 self.state.log("FFmpeg đã có sẵn, bỏ qua bước tải.")
                 self.state.progress = 20.0
                 return
-            self.state.log("FFmpeg hệ thống không tương thích NVENC GPU hiện tại — tải bản tương thích vào bin...")
 
         self.state.stage = "ffmpeg"
         if not IS_WINDOWS:
@@ -388,7 +388,8 @@ class EnvironmentInstaller:
         part_path = zip_path.with_suffix(".zip.part")
         urls = [
             (FFMPEG_WIN_URL, "FFmpeg"),
-            (FFMPEG_WIN_FALLBACK_URL, "FFmpeg (dự phòng)"),
+            (FFMPEG_WIN_FALLBACK_URL, "FFmpeg (dự phòng 1)"),
+            (FFMPEG_WIN_FALLBACK2_URL, "FFmpeg (dự phòng 2)"),
         ]
         last_err: Exception | None = None
         for idx, (url, label) in enumerate(urls):
@@ -526,7 +527,7 @@ class EnvironmentInstaller:
             t0 = time.time()
 
             def _monitor_progress() -> None:
-                while not stop_mon.wait(2.5):
+                while not stop_mon.wait(1.2):
                     if self._cancel_event.is_set():
                         proc.terminate()
                         return
@@ -597,36 +598,27 @@ class EnvironmentInstaller:
             return False
 
     def _sanitize_managed_python_dir(self) -> None:
-        """Remove broken NTFS junctions/symlinks and stale .temp dirs in runtime/python."""
+        """Remove stale .temp download fragments or broken NTFS junctions in runtime/python."""
         py_root = RUNTIME_DIR / "python"
         if not py_root.is_dir():
             return
-        py_rel = "python.exe" if IS_WINDOWS else "bin/python3"
         try:
-            with os.scandir(py_root) as it:
-                for entry in it:
-                    p = Path(entry.path)
-                    if entry.name == ".temp":
-                        shutil.rmtree(p, ignore_errors=True)
-                        continue
+            for entry in list(py_root.iterdir()):
+                if entry.name == ".temp":
+                    shutil.rmtree(entry, ignore_errors=True)
+                    continue
+                if entry.name.startswith("cpython-"):
                     try:
-                        os.stat(p)
-                        lstat_res = os.lstat(p)
-                        is_reparse = (
-                            bool(getattr(lstat_res, "st_file_attributes", 0) & 0x0400)
-                            if IS_WINDOWS
-                            else p.is_symlink()
-                        )
-                        if is_reparse and entry.name.startswith("cpython-") and not (p / py_rel).is_file():
-                            raise OSError("Broken python link")
-                    except OSError:
-                        self.state.log(f"Dọn liên kết Python hỏng: {p.name}")
-                        for remover in (os.rmdir, os.unlink, lambda x: shutil.rmtree(x, ignore_errors=True)):
-                            try:
-                                remover(p)
-                                break
-                            except OSError:
-                                pass
+                        is_reparse = bool(entry.lstat().st_file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
+                    except Exception:
+                        is_reparse = entry.is_symlink()
+                    py_exe = entry / ("python.exe" if IS_WINDOWS else "bin/python3")
+                    if is_reparse and not py_exe.is_file():
+                        self.state.log(f"Dọn liên kết Python hỏng: {entry.name}")
+                        try:
+                            entry.rmdir()
+                        except Exception:
+                            shutil.rmtree(entry, ignore_errors=True)
         except OSError:
             pass
 
@@ -645,16 +637,13 @@ class EnvironmentInstaller:
             env["UV_SYSTEM_CERTS"] = "true"
             env["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
-            # Step 3: Ensure a working isolated Python 3.11 venv via uv (auto-recreates if moved/corrupted)
+            # Step 3: Ensure managed Python 3.11 + isolated venv via uv (live progress 32% -> 42%)
             self.state.stage = "python"
             self.state.progress = 32.0
-            self.state.message = "Đang khởi tạo Python 3.11 độc lập..."
+            self.state.message = "Đang kiểm tra Python 3.11 độc lập..."
+            self._sanitize_managed_python_dir()
             ai_py = get_ai_python_path()
             if not self._is_ai_python_working(ai_py, env):
-                if VENV_DIR.exists():
-                    self.state.log("Phát hiện venv cũ bị hỏng hoặc sai đường dẫn — đang tạo lại...")
-                    shutil.rmtree(VENV_DIR, ignore_errors=True)
-                self._sanitize_managed_python_dir()
                 venv_cmd = [
                     str(uv_path),
                     "venv",
@@ -665,16 +654,45 @@ class EnvironmentInstaller:
                     "--relocatable",
                     str(VENV_DIR),
                 ]
-                try:
-                    self._run_hidden_streamed(venv_cmd, env, "Tạo môi trường Python 3.11", retries=1)
-                except Exception as first_exc:
-                    if self._cancel_event.is_set():
+                for py_try in range(2):
+                    if not _find_managed_base_python():
+                        self.state.message = "Đang tải Python 3.11 (~25 MB)..."
+                        self._run_hidden_streamed(
+                            [str(uv_path), "python", "install", "3.11", "--managed-python"],
+                            env,
+                            "Tải Python 3.11 (~25 MB)",
+                            start_pct=32.0,
+                            end_pct=40.0,
+                            expected_mb=62.0,
+                            monitor_dir=RUNTIME_DIR / "python",
+                            retries=3,
+                        )
+                    if VENV_DIR.exists():
+                        self.state.log("Phát hiện venv cũ bị hỏng hoặc sai đường dẫn — đang tạo lại...")
+                        shutil.rmtree(VENV_DIR, ignore_errors=True)
+                    self.state.progress = max(self.state.progress, 40.0)
+                    self.state.message = "Đang tạo môi trường ảo Python 3.11..."
+                    try:
+                        self._run_hidden_streamed(
+                            venv_cmd,
+                            env,
+                            "Tạo môi trường Python 3.11",
+                            start_pct=40.0,
+                            end_pct=42.0,
+                            expected_mb=5.0,
+                            retries=1,
+                        )
+                        break
+                    except Exception as py_err:
+                        if py_try == 0 and not self._cancel_event.is_set():
+                            self.state.log(f"Đang dọn thư mục Python quản lý và thử lại: {py_err}")
+                            shutil.rmtree(RUNTIME_DIR / "python", ignore_errors=True)
+                            continue
                         raise
-                    self.state.log(f"Đang dọn thư mục Python quản lý và thử lại: {first_exc}")
-                    shutil.rmtree(RUNTIME_DIR / "python", ignore_errors=True)
-                    shutil.rmtree(VENV_DIR, ignore_errors=True)
-                    self._run_hidden_streamed(venv_cmd, env, "Tạo môi trường Python 3.11", retries=2)
+                repair_portable_venv()
                 ai_py = get_ai_python_path()
+                # Refresh PATH now that base Python & venv Scripts exist (keep UV_* vars intact)
+                env["PATH"] = get_ai_env_vars()["PATH"]
 
             if not ai_py:
                 raise RuntimeError("Không tìm thấy Python sau khi tạo môi trường AI.")
@@ -736,29 +754,82 @@ class EnvironmentInstaller:
 
             if mode in ("all", "ocr_only"):
                 # Step 6: Smart multi-machine ONNX install:
-                #   NVIDIA GPU -> onnxruntime-gpu (CUDA 12, matching PyTorch/Whisper)
-                #   Windows non-NVIDIA (Intel Iris Xe / UHD, AMD Radeon, CPU) -> onnxruntime-directml (DML + CPU)
-                #   Other OS -> standard onnxruntime (CPU)
+                #   NVIDIA GPU -> onnxruntime-gpu[cuda,cudnn] + cublas/cudnn
+                #   Windows non-NVIDIA -> onnxruntime-directml (Intel/AMD iGPU + CPU fallback)
+                #   Other / fallback -> standard onnxruntime CPU
                 gpu = detect_nvidia_gpu()
                 use_cuda = gpu["has_gpu"] and not force_cpu
                 self.state.stage = "ocr"
                 start_p = 86.0 if mode == "all" else 42.0
                 self.state.progress = start_p
 
-                # Remove conflicting onnxruntime packages so switching CPU/DML/CUDA stays clean
-                conflict_pkgs = (
-                    ["onnxruntime", "onnxruntime-directml", "onnxruntime-openvino"]
-                    if use_cuda
-                    else (
-                        ["onnxruntime-gpu", "onnxruntime", "onnxruntime-openvino"]
-                        if (IS_WINDOWS and not force_cpu)
-                        else ["onnxruntime-gpu", "onnxruntime-directml", "onnxruntime-openvino"]
+                if use_cuda:
+                    conflicts = ("onnxruntime", "onnxruntime-directml", "onnxruntime-openvino")
+                    ocr_pkgs = [
+                        "rapidocr",
+                        "opencv-python-headless",
+                        "onnxruntime-gpu[cuda,cudnn]>=1.20.0,<1.27",
+                        "nvidia-cublas-cu12",
+                        "nvidia-cudnn-cu12",
+                    ]
+                    self.state.message = f"Phát hiện {gpu['name']} — Đang cài OCR & MDX-Net hỗ trợ GPU CUDA..."
+                    expected_ocr_mb = 480.0
+                elif IS_WINDOWS:
+                    conflicts = ("onnxruntime-gpu", "onnxruntime", "onnxruntime-openvino")
+                    ocr_pkgs = ["rapidocr", "opencv-python-headless", "onnxruntime-directml"]
+                    self.state.message = "Đang cài OCR & MDX-Net hỗ trợ card tích hợp DirectML / CPU..."
+                    expected_ocr_mb = 110.0
+                else:
+                    conflicts = ("onnxruntime-gpu", "onnxruntime-directml", "onnxruntime-openvino")
+                    ocr_pkgs = ["rapidocr", "opencv-python-headless", "onnxruntime"]
+                    self.state.message = "Đang cài đặt OCR & MDX-Net ONNX (~95 MB)..."
+                    expected_ocr_mb = 95.0
+
+                try:
+                    subprocess.run(
+                        [str(uv_path), "pip", "uninstall", "--python", str(ai_py), *conflicts],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        env=env,
+                        **hidden_subprocess_kwargs(),
                     )
-                )
-                for conflict_pkg in conflict_pkgs:
+                except Exception:
+                    pass
+
+                try:
+                    self._run_hidden_streamed(
+                        [
+                            str(uv_path),
+                            "pip",
+                            "install",
+                            "--python",
+                            str(ai_py),
+                            *ocr_pkgs,
+                        ],
+                        env,
+                        "Cài đặt RapidOCR & ONNX",
+                        start_pct=start_p,
+                        end_pct=98.0,
+                        expected_mb=expected_ocr_mb,
+                    )
+                except Exception as ort_err:
+                    if self._cancel_event.is_set() or ("onnxruntime" in ocr_pkgs):
+                        raise
+                    self.state.log(f"Cài ONNX tăng tốc GPU thất bại ({ort_err}), chuyển sang bản CPU tiêu chuẩn...")
+                    self.state.message = "Chuyển sang cài đặt OCR & MDX-Net chế độ CPU tiêu chuẩn..."
                     try:
                         subprocess.run(
-                            [str(uv_path), "pip", "uninstall", "--python", str(ai_py), conflict_pkg],
+                            [
+                                str(uv_path),
+                                "pip",
+                                "uninstall",
+                                "--python",
+                                str(ai_py),
+                                "onnxruntime-gpu",
+                                "onnxruntime-directml",
+                                "onnxruntime-openvino",
+                            ],
                             capture_output=True,
                             text=True,
                             timeout=30,
@@ -767,38 +838,23 @@ class EnvironmentInstaller:
                         )
                     except Exception:
                         pass
-
-                ocr_pkgs = ["rapidocr", "opencv-python-headless"]
-                if use_cuda:
-                    # Pin <1.27 so onnxruntime-gpu stays on CUDA 12 (1.27+ requires CUDA 13)
-                    # Include [cuda,cudnn] + cublas so OCR/MDX works even in ocr_only mode without PyTorch
-                    ocr_pkgs.extend(["onnxruntime-gpu[cuda,cudnn]>=1.20.0,<1.27", "nvidia-cublas-cu12"])
-                    self.state.message = f"Phát hiện {gpu['name']} — Đang cài OCR & MDX-Net hỗ trợ GPU CUDA..."
-                    expected_ocr_mb = 480.0
-                elif IS_WINDOWS and not force_cpu:
-                    ocr_pkgs.append("onnxruntime-directml")
-                    self.state.message = "Đang cài OCR & MDX-Net hỗ trợ card tích hợp DirectML / CPU..."
-                    expected_ocr_mb = 110.0
-                else:
-                    ocr_pkgs.append("onnxruntime")
-                    self.state.message = "Đang cài đặt OCR & MDX-Net ONNX (~95 MB)..."
-                    expected_ocr_mb = 95.0
-
-                self._run_hidden_streamed(
-                    [
-                        str(uv_path),
-                        "pip",
-                        "install",
-                        "--python",
-                        str(ai_py),
-                        *ocr_pkgs,
-                    ],
-                    env,
-                    "Cài đặt RapidOCR & ONNX",
-                    start_pct=start_p,
-                    end_pct=98.0,
-                    expected_mb=expected_ocr_mb,
-                )
+                    self._run_hidden_streamed(
+                        [
+                            str(uv_path),
+                            "pip",
+                            "install",
+                            "--python",
+                            str(ai_py),
+                            "rapidocr",
+                            "opencv-python-headless",
+                            "onnxruntime",
+                        ],
+                        env,
+                        "Cài đặt RapidOCR & ONNX (CPU)",
+                        start_pct=start_p,
+                        end_pct=98.0,
+                        expected_mb=95.0,
+                    )
 
             if mode == "whisper_only":
                 # Separate optional download (~1.55 GB): faster-whisper + large-v3-turbo (excluded from "all")

@@ -1,5 +1,6 @@
 .venv/
 .build_venv/
+.build_venv311/
 __pycache__/
 *.pyc
 build/

@@ -44,6 +44,14 @@ def _to_seconds(h: str, m: str, s: str, ms: str) -> float:
     return int(h) * 3600 + int(m) * 60 + int(s) + ms_val / 1000.0
 
 
+def clean_tts_text(text: str) -> str:
+    """Strip Khmer zero-width characters and collapse whitespace for reliable Edge-TTS synthesis."""
+    cleaned = text.replace("\u200b", " ").replace("\u200c", " ").replace("\u200d", " ")
+    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def parse_srt(content: str) -> list[dict[str, Any]]:
     """Parse SRT content into timed cue dicts: {index, start, end, text}."""
     cleaned = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -67,8 +75,7 @@ def parse_srt(content: str) -> list[dict[str, Any]]:
         start = _to_seconds(*match.groups()[:4])
         end = _to_seconds(*match.groups()[4:])
         text_lines = lines[time_line_idx + 1 :]
-        text = " ".join(text_lines)
-        text = _HTML_TAG_RE.sub("", text).strip()
+        text = clean_tts_text(" ".join(text_lines))
         if not text:
             continue
         cues.append(
@@ -138,7 +145,7 @@ class TTSJob:
     rate: str = "+0%"
     pitch: str = "+0Hz"
     auto_fit: bool = True
-    max_speed: float = 2.0
+    max_speed: float = 6.0
     concurrency: int = 6
     pause_between_txt: float = 0.35
     output_format: str = "mp3"
@@ -308,9 +315,13 @@ class TTSManager:
         import random
         import edge_tts
 
+        clean = clean_tts_text(text)
+        if not clean or (not any(c.isalnum() for c in clean) and len(clean) < 3):
+            return False
+
         for attempt in range(1, max_retries + 1):
             try:
-                comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+                comm = edge_tts.Communicate(text=clean, voice=voice, rate=rate, pitch=pitch)
                 await comm.save(str(out_mp3))
                 if out_mp3.is_file() and out_mp3.stat().st_size > 100:
                     await asyncio.sleep(random.uniform(0.15, 0.4))
@@ -422,23 +433,21 @@ class TTSManager:
                         trailing_gap = 0.0
                         if job.mode == "srt":
                             if idx + 1 < len(items):
-                                raw_slot = items[idx + 1]["start"] - item["start"]
-                                if raw_slot <= 0.25:
-                                    target_dur = max(0.25, item["end"] - item["start"])
-                                else:
-                                    target_dur = raw_slot
+                                # Lock strictly to next cue start time so total timeline duration never stretches
+                                target_dur = max(0.05, float(items[idx + 1]["start"]) - float(item["start"]))
                             else:
-                                target_dur = max(0.5, item["end"] - item["start"])
+                                target_dur = max(0.5, float(item["end"]) - float(item["start"]))
 
                             if not ok:
-                                self._make_silence_wav(ffmpeg, 0.05, ready_wav)
-                                trailing_gap = max(0.0, target_dur - 0.05)
+                                sil_dur = min(0.05, target_dur)
+                                self._make_silence_wav(ffmpeg, sil_dur, ready_wav)
+                                trailing_gap = max(0.0, target_dur - sil_dur)
                             else:
                                 actual_dur = probe_duration(raw_mp3)
                                 filters: list[str] = []
                                 speed = 1.0
-                                if job.auto_fit and target_dur > 0.25 and actual_dur > target_dur:
-                                    max_spd = max(1.0, float(job.max_speed or 2.0))
+                                if job.auto_fit and target_dur > 0.20 and actual_dur > target_dur:
+                                    max_spd = max(1.0, float(job.max_speed or 6.0))
                                     speed = min(max_spd, actual_dur / target_dur)
                                     filters.append(build_atempo_chain(speed))
                                 filters.append(f"atrim=0:{target_dur:.4f}")
@@ -554,8 +563,12 @@ class TTSManager:
             if job.mode == "txt" and job.pause_between_txt > 0.02:
                 self._make_silence_wav(ffmpeg, job.pause_between_txt, silence_gap)
 
+            silence_carry = 0.0
+
             def write_silence_entries(f_handle: Any, dur: float, tag: str) -> None:
-                rem = dur
+                nonlocal silence_carry
+                rem = dur + silence_carry
+                silence_carry = 0.0
                 if rem >= 10.0:
                     if not silence_10s.is_file():
                         self._make_silence_wav(ffmpeg, 10.0, silence_10s)
@@ -572,14 +585,16 @@ class TTSManager:
                     for _ in range(cnt1):
                         f_handle.write(f"file '{esc1}'\n")
                     rem -= cnt1 * 1.0
-                if rem > 0.02:
+                if rem >= 0.01:
                     rem_wav = clips_dir / f"sil_rem_{tag}.wav"
                     self._make_silence_wav(ffmpeg, rem, rem_wav)
                     escr = str(rem_wav.resolve()).replace("'", "'\\''")
                     f_handle.write(f"file '{escr}'\n")
+                else:
+                    silence_carry = max(0.0, rem)
 
             with open(concat_list, "w", encoding="utf-8") as f:
-                if job.mode == "srt" and items and items[0]["start"] > 0.02:
+                if job.mode == "srt" and items and items[0]["start"] > 0.01:
                     write_silence_entries(f, items[0]["start"], "lead")
 
                 for idx in range(len(items)):
@@ -588,7 +603,7 @@ class TTSManager:
                     f.write(f"file '{esc}'\n")
                     if job.mode == "srt":
                         gap = float(gaps_map.get(str(idx), 0.0))
-                        if gap > 0.02:
+                        if gap > 0.0 or silence_carry > 0.0:
                             write_silence_entries(f, gap, str(idx))
                     elif job.mode == "txt" and job.pause_between_txt > 0.02 and idx < len(items) - 1:
                         s_esc = str(silence_gap.resolve()).replace("'", "'\\''")

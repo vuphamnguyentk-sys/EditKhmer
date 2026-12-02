@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "EditKhmer"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 IS_WINDOWS = sys.platform == "win32"
 IS_FROZEN = getattr(sys, "frozen", False)
@@ -145,6 +145,22 @@ def repair_portable_venv() -> bool:
         cfg_path = VENV_DIR / "pyvenv.cfg"
         if not cfg_path.is_file():
             return False
+        base_py = _find_managed_base_python()
+        if not base_py:
+            return False
+
+        # Ensure Python & VC++ runtime DLLs exist in VENV_DIR/Scripts so Windows never pops up missing-DLL errors
+        if IS_WINDOWS:
+            scripts_dir = VENV_DIR / "Scripts"
+            for dll_name in ("python311.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+                src_dll = base_py.parent / dll_name
+                dst_dll = scripts_dir / dll_name
+                if src_dll.is_file() and not dst_dll.is_file():
+                    try:
+                        shutil.copy2(src_dll, dst_dll)
+                    except OSError:
+                        pass
+
         try:
             lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -152,23 +168,25 @@ def repair_portable_venv() -> bool:
 
         home_val = ""
         for line in lines:
-            if line.strip().lower().startswith("home"):
-                _, _, rhs = line.partition("=")
+            clean_line = line.lstrip("\ufeff").strip()
+            if clean_line.lower().startswith("home"):
+                _, _, rhs = clean_line.partition("=")
                 home_val = rhs.strip()
                 break
 
         py_exe_name = "python.exe" if IS_WINDOWS else "python"
+        expected_home = base_py.parent.resolve()
         if home_val:
             home_dir = Path(home_val)
             try:
-                if home_dir.is_dir() and (home_dir / py_exe_name).is_file():
+                if (
+                    home_dir.is_dir()
+                    and (home_dir / py_exe_name).is_file()
+                    and home_dir.resolve() == expected_home
+                ):
                     return True
             except OSError:
                 pass
-
-        base_py = _find_managed_base_python()
-        if not base_py:
-            return False
 
         try:
             proc = subprocess.run(
@@ -178,8 +196,33 @@ def repair_portable_venv() -> bool:
                 timeout=30,
                 **hidden_subprocess_kwargs(),
             )
-            return proc.returncode == 0
+            if proc.returncode == 0:
+                return True
         except Exception:
+            pass
+
+        # Fallback: rewrite pyvenv.cfg home path directly (handles non-ASCII / locked launcher cases)
+        try:
+            new_lines: list[str] = []
+            replaced = False
+            for line in lines:
+                clean_line = line.lstrip("\ufeff").strip()
+                if clean_line.lower().startswith("home"):
+                    new_lines.append(f"home = {expected_home}")
+                    replaced = True
+                elif clean_line.lower().startswith("base-prefix"):
+                    new_lines.append(f"base-prefix = {expected_home}")
+                elif clean_line.lower().startswith("base-exec-prefix"):
+                    new_lines.append(f"base-exec-prefix = {expected_home}")
+                elif clean_line.lower().startswith("base-executable"):
+                    new_lines.append(f"base-executable = {base_py.resolve()}")
+                else:
+                    new_lines.append(line.lstrip("\ufeff"))
+            if not replaced:
+                new_lines.insert(0, f"home = {expected_home}")
+            cfg_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            return True
+        except OSError:
             return False
 
 
@@ -203,10 +246,14 @@ def get_ai_env_vars() -> dict[str, str]:
     env["XDG_CACHE_HOME"] = str(MODELS_DIR / "cache")
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    # Prepend managed bin dir and CUDA/OpenVINO DLL folders inside venv so ffmpeg & onnxruntime find them
+    # Prepend managed bin, base Python DLL dir, and CUDA/OpenVINO DLL folders so ffmpeg, python311.dll & onnxruntime load cleanly
     path_sep = ";" if IS_WINDOWS else ":"
     extra_paths = [str(BIN_DIR)]
+    base_py = _find_managed_base_python()
+    if base_py:
+        extra_paths.append(str(base_py.parent))
     if IS_WINDOWS:
+        extra_paths.append(str(VENV_DIR / "Scripts"))
         site_pkgs = VENV_DIR / "Lib" / "site-packages"
         nvidia_root = site_pkgs / "nvidia"
         if nvidia_root.is_dir():

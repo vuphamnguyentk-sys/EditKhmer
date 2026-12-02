@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -233,15 +234,16 @@ class DemucsManager:
         if not src.is_file():
             raise FileNotFoundError(f"Không tìm thấy file: {input_path}")
 
-        file_duration = probe_duration(src)
-        if file_duration <= 0:
+        file_dur = probe_duration(src)
+        if file_dur <= 0:
             raise ValueError("File audio không có dữ liệu hoặc thời lượng bằng 0.")
 
-        s_sec = max(0.0, min(file_duration, float(start_sec or 0.0)))
-        e_raw = float(end_sec or 0.0)
-        e_sec = min(file_duration, e_raw) if e_raw > s_sec + 0.05 else file_duration
-        duration = max(0.1, e_sec - s_sec)
-        tl_start = max(0.0, float(timeline_start or 0.0))
+        s_sec = max(0.0, min(file_dur, float(start_sec)))
+        e_sec = float(end_sec) if float(end_sec) > s_sec else file_dur
+        e_sec = min(file_dur, e_sec)
+        duration = round(max(0.0, e_sec - s_sec), 3)
+        if duration <= 0.05:
+            raise ValueError("Đoạn cắt quá ngắn để tách giọng.")
 
         if model == "mdx_vocal" and stems == "4stems":
             model = "htdemucs"
@@ -264,8 +266,8 @@ class DemucsManager:
             overlap=4.0,
             start_sec=round(s_sec, 3),
             end_sec=round(e_sec, 3),
-            timeline_start=round(tl_start, 3),
-            total_duration=round(duration, 3),
+            timeline_start=round(max(0.0, float(timeline_start)), 3),
+            total_duration=duration,
             total_chunks=len(chunks),
             status="queued",
             message=f"Đã chia thành {len(chunks)} đoạn — sẵn sàng tách",
@@ -362,14 +364,14 @@ class DemucsManager:
         for line in proc.stdout:
             clean = line.strip()
             if clean:
-                output_tail.append(clean)
-                if len(output_tail) > 25:
-                    output_tail.pop(0)
                 if on_line is not None:
                     try:
                         on_line(clean)
                     except Exception:
                         pass
+                output_tail.append(clean)
+                if len(output_tail) > 25:
+                    output_tail.pop(0)
         code = proc.wait()
 
         with self._lock:
@@ -451,7 +453,7 @@ class DemucsManager:
 
                 t0 = time.monotonic()
 
-                # 1. Extract padded chunk as 44.1kHz stereo WAV (hybrid pre+post seek avoids 9h full decode)
+                # 1. Extract padded chunk as 44.1kHz stereo WAV relative to trimmed [start_sec, end_sec]
                 chunk_wav = chunks_in_dir / f"chunk_{chunk.index:05d}.wav"
                 abs_extract_start = max(0.0, job.start_sec + chunk.extract_start)
                 seek_pre = max(0.0, abs_extract_start - 1.5)
@@ -530,23 +532,32 @@ class DemucsManager:
                         sep_cmd.extend(["-j", str(cpu_jobs)])
                     sep_cmd.append(str(chunk_wav))
 
-                def _on_sep_line(clean_line: str) -> None:
-                    if clean_line.startswith("MDX_PROGRESS:"):
+                def _on_sep_line(line: str, c_idx: int = chunk.index, tot_c: int = max(1, job.total_chunks)) -> None:
+                    sub_pct: float | None = None
+                    if line.startswith("MDX_PROGRESS:"):
                         try:
-                            sub_pct = max(0.0, min(100.0, float(clean_line.split(":", 1)[1].strip())))
+                            sub_pct = float(line.split(":", 1)[1])
                         except ValueError:
-                            return
+                            sub_pct = None
+                    elif "[MDX] Downloading" in line:
                         with self._lock:
-                            done_c = len(job.completed_chunks)
-                            overall = ((done_c + sub_pct / 100.0) / max(1, job.total_chunks)) * 92.0
-                            job.progress = round(min(92.0, overall), 1)
-                            job.message = f"Đang tách đoạn {chunk.index + 1}/{job.total_chunks} ({sub_pct:.0f}%)..."
-                    elif "[MDX] Downloading" in clean_line:
+                            job.message = f"Đang tải model MDX-Net (~64 MB) cho đoạn {c_idx + 1}/{tot_c}..."
+                        return
+                    elif "[MDX] Loading" in line:
                         with self._lock:
-                            job.message = f"Đang tải model MDX-Net (~64 MB) cho đoạn {chunk.index + 1}/{job.total_chunks}..."
-                    elif "[MDX] Loading" in clean_line:
+                            job.message = f"Đang nạp model tách giọng (đoạn {c_idx + 1}/{tot_c})..."
+                            job.progress = max(job.progress, round((len(job.completed_chunks) + 0.04) / tot_c * 92.0, 1))
+                        return
+                    else:
+                        m = re.search(r"(\d{1,3})%\|", line)
+                        if m:
+                            sub_pct = float(m.group(1))
+                    if sub_pct is not None:
+                        frac = max(0.0, min(1.0, sub_pct / 100.0))
+                        overall = ((len(job.completed_chunks) + frac) / tot_c) * 92.0
                         with self._lock:
-                            job.message = f"Đang nạp MDX-Net cho đoạn {chunk.index + 1}/{job.total_chunks}..."
+                            job.progress = round(min(92.0, max(job.progress, overall)), 1)
+                            job.message = f"Đang tách đoạn {c_idx + 1}/{tot_c} ({int(round(sub_pct))}%)..."
 
                 code, out = self._run_subprocess(job_id, sep_cmd, env=env, on_line=_on_sep_line)
                 if cancel_ev.is_set() or pause_ev.is_set():

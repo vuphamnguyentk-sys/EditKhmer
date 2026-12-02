@@ -76,12 +76,6 @@ def probe_video_info(file_path: str | Path) -> dict[str, Any] | None:
         return None
 
 
-_CPU_VIDEO_ENCODER: tuple[str, list[str]] = (
-    "CPU",
-    ["-c:v", "libx264", "-preset", "superfast", "-crf", "21", "-threads", "0", "-pix_fmt", "yuv420p"],
-)
-
-
 def _detect_best_video_encoder(ffmpeg: Path) -> tuple[str, list[str]]:
     """Auto-detect fastest working H.264 encoder (NVIDIA NVENC -> Intel QSV -> AMD AMF -> CPU libx264)."""
     key = str(ffmpeg)
@@ -137,8 +131,12 @@ def _detect_best_video_encoder(ffmpeg: Path) -> tuple[str, list[str]]:
         except Exception:
             pass
 
-    _VIDEO_ENCODER_CACHE[key] = _CPU_VIDEO_ENCODER
-    return _CPU_VIDEO_ENCODER
+    fallback = (
+        "CPU",
+        ["-c:v", "libx264", "-preset", "superfast", "-crf", "21", "-threads", "0", "-pix_fmt", "yuv420p"],
+    )
+    _VIDEO_ENCODER_CACHE[key] = fallback
+    return fallback
 
 
 def _peak_cache_path(file_path: Path, target_points: int) -> Path:
@@ -148,7 +146,7 @@ def _peak_cache_path(file_path: Path, target_points: int) -> Path:
     return CACHE_DIR / f"peaks_{digest}.json"
 
 
-def probe_media_info(file_path: str | Path, target_points: int = 2400) -> dict[str, Any]:
+def probe_media_info(file_path: str | Path, target_points: int = 4000) -> dict[str, Any]:
     """Return instant media metadata (<0.2s even for 2GB+ 9-hour videos) using cached peaks if available."""
     src = Path(file_path)
     if not src.is_file():
@@ -160,6 +158,7 @@ def probe_media_info(file_path: str | Path, target_points: int = 2400) -> dict[s
             with open(cache_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 data["cached"] = True
+                data.setdefault("has_audio", any(v > 0.005 for v in (data.get("peaks") or [])))
                 return data
         except Exception:
             pass
@@ -169,12 +168,13 @@ def probe_media_info(file_path: str | Path, target_points: int = 2400) -> dict[s
         "path": str(src.resolve()),
         "name": src.name,
         "duration": round(duration, 3),
-        "peaks": [0.22] * 160,
+        "peaks": [],
+        "has_audio": True,
         "cached": False,
     }
 
 
-def generate_waveform_peaks(file_path: str | Path, target_points: int = 2400) -> dict[str, Any]:
+def generate_waveform_peaks(file_path: str | Path, target_points: int = 4000) -> dict[str, Any]:
     """Compute lightweight normalized amplitude peaks via streaming FFmpeg PCM pipe.
 
     Handles 9+ hour files with constant low RAM (~1 MB) and caches the result on disk.
@@ -268,8 +268,7 @@ def generate_waveform_peaks(file_path: str | Path, target_points: int = 2400) ->
             offset = 0
             limit = len(buf) - (len(buf) % bucket_bytes)
             while offset < limit:
-                chunk = memoryview(buf)[offset : offset + bucket_bytes]
-                samples = struct.unpack(f"<{samples_per_bucket}h", chunk)
+                samples = struct.unpack_from(f"<{samples_per_bucket}h", buf, offset)
                 amp = max(abs(min(samples)), abs(max(samples)))
                 peaks.append(round(min(1.0, amp / 32768.0), 3))
                 offset += bucket_bytes
@@ -285,19 +284,25 @@ def generate_waveform_peaks(file_path: str | Path, target_points: int = 2400) ->
 
         rc = proc.wait()
         err_t.join(timeout=1.5)
-        has_audio = bool(peaks and max(peaks) >= 0.005)
+        has_audio = True
         if rc != 0 and not peaks:
             err_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-            if "does not contain any stream" in err_msg.lower() or "output file does not contain" in err_msg.lower():
+            low_err = err_msg.lower()
+            if "does not contain any stream" in low_err or "matches no streams" in low_err or "no audio" in low_err:
                 has_audio = False
+                peaks = [0.0] * 160
             elif err_msg:
                 raise RuntimeError(f"Lỗi đọc sóng âm: {err_msg[-240:]}")
+
+        if not peaks:
+            has_audio = False
+            peaks = [0.0] * 160
 
         result = {
             "path": str(src.resolve()),
             "name": src.name,
             "duration": round(duration, 3),
-            "peaks": peaks or [0.0],
+            "peaks": peaks,
             "has_audio": has_audio,
         }
         try:
@@ -508,77 +513,52 @@ class ExportManager:
         t.start()
         return asdict(task)
 
-    def _execute_ffmpeg_progress(
-        self,
-        task: ExportTask,
-        cmd: list[str],
-        total_dur: float,
-        msg_prefix: str = "Đang xuất file...",
-    ) -> tuple[int, str]:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **hidden_subprocess_kwargs(),
-        )
-        with self._lock:
-            self._procs[task.id] = proc
-        assert proc.stdout is not None
-        stderr_chunks: list[str] = []
-
-        def _drain_stderr() -> None:
-            if proc.stderr is not None:
-                stderr_chunks.append(proc.stderr.read())
-
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        err_thread.start()
-
-        for line in proc.stdout:
-            if task.id in self._cancelled:
-                break
-            line = line.strip()
-            if line.startswith("out_time_us="):
-                try:
-                    us = int(line.split("=", 1)[1])
-                    sec = us / 1_000_000.0
-                    if total_dur > 0:
-                        task.progress = round(min(99.0, (sec / total_dur) * 100.0), 1)
-                        task.message = f"{msg_prefix} {task.progress:.0f}%"
-                except ValueError:
-                    pass
-
-        proc.wait()
-        err_thread.join(timeout=2.0)
-        with self._lock:
-            self._procs.pop(task.id, None)
-        return proc.returncode, "".join(stderr_chunks)
-
-    def _run_export(
-        self,
-        task: ExportTask,
-        cmd: list[str],
-        total_dur: float,
-        fallback_cmd: list[str] | None = None,
-        enc_label: str | None = None,
-    ) -> None:
+    def _run_export(self, task: ExportTask, cmd: list[str], total_dur: float) -> None:
         try:
-            prefix = f"Đang xuất ({enc_label})..." if enc_label else "Đang xuất file..."
-            rc, stderr = self._execute_ffmpeg_progress(task, cmd, total_dur, prefix)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **hidden_subprocess_kwargs(),
+            )
+            with self._lock:
+                self._procs[task.id] = proc
+            assert proc.stdout is not None
+            stderr_chunks: list[str] = []
+
+            def _drain_stderr() -> None:
+                if proc.stderr is not None:
+                    stderr_chunks.append(proc.stderr.read())
+
+            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            err_thread.start()
+
+            for line in proc.stdout:
+                if task.id in self._cancelled:
+                    break
+                line = line.strip()
+                if line.startswith("out_time_us="):
+                    try:
+                        us = int(line.split("=", 1)[1])
+                        sec = us / 1_000_000.0
+                        if total_dur > 0:
+                            task.progress = round(min(99.0, (sec / total_dur) * 100.0), 1)
+                            task.message = f"Đang xuất file... {task.progress:.0f}%"
+                    except ValueError:
+                        pass
+
+            proc.wait()
+            err_thread.join(timeout=2.0)
+            with self._lock:
+                self._procs.pop(task.id, None)
             if task.id in self._cancelled:
                 return
-
-            if rc != 0 and fallback_cmd is not None:
-                task.progress = 0.0
-                task.message = "Đang chuyển sang CPU (libx264)..."
-                rc, stderr = self._execute_ffmpeg_progress(task, fallback_cmd, total_dur, "Đang xuất (CPU)...")
-                if task.id in self._cancelled:
-                    return
-
-            if rc != 0:
-                raise RuntimeError(stderr.strip()[-400:] or f"FFmpeg thoát với mã lỗi {rc}")
+            stderr = "".join(stderr_chunks)
+            if proc.returncode != 0:
+                raise RuntimeError(stderr.strip()[-400:] or f"FFmpeg thoát với mã lỗi {proc.returncode}")
 
             task.status = "completed"
             task.progress = 100.0
@@ -1025,34 +1005,30 @@ class ExportManager:
             enc_label, enc_args = _detect_best_video_encoder(ffmpeg)
             video_args.extend(enc_args)
 
-        def _build_mp4_cmd(v_args: list[str]) -> list[str]:
-            return [
-                str(ffmpeg),
-                "-y",
-                "-filter_complex_threads",
-                "0",
-                *inputs,
-                "-filter_complex",
-                ";".join(filter_parts),
-                "-map",
-                video_map,
-                "-map",
-                "[out]",
-                *v_args,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                "-progress",
-                "pipe:1",
-                "-nostats",
-                str(out_path),
-            ]
-
-        cmd = _build_mp4_cmd(video_args)
-        fallback_cmd = _build_mp4_cmd(list(_CPU_VIDEO_ENCODER[1])) if (need_video_reencode and enc_label != "CPU") else None
+        cmd = [
+            str(ffmpeg),
+            "-y",
+            "-filter_complex_threads",
+            "0",
+            *inputs,
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            video_map,
+            "-map",
+            "[out]",
+            *video_args,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            str(out_path),
+        ]
 
         task_id = uuid.uuid4().hex[:10]
         mode_desc = "Copy gốc" if not need_video_reencode else f"{resolution}p / {fps}fps • {enc_label}"
@@ -1072,7 +1048,7 @@ class ExportManager:
         est_dur = max_end_time if has_timeline_video_edits else max(max_end_time, vid_dur)
         t = threading.Thread(
             target=self._run_export,
-            args=(task, cmd, est_dur, fallback_cmd, enc_label),
+            args=(task, cmd, est_dur),
             daemon=True,
         )
         t.start()

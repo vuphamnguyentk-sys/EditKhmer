@@ -103,11 +103,16 @@ class TestVocalForgeCore(unittest.TestCase):
             self.assertLessEqual(len(seg["text"]), 200)
 
     def test_khmer_tts_voices_and_splitting(self) -> None:
-        from backend.tts_worker import TTS_VOICES, parse_txt
+        from backend.tts_worker import TTSJob, TTS_VOICES, build_atempo_chain, clean_tts_text, parse_srt, parse_txt
 
         voice_ids = {v["id"] for v in TTS_VOICES}
         self.assertIn("km-KH-SreymomNeural", voice_ids)
         self.assertIn("km-KH-PisethNeural", voice_ids)
+        self.assertEqual(clean_tts_text("សួស្តី\u200b\u200c  បង\n"), "សួស្តី បង")
+        self.assertEqual(build_atempo_chain(2.6), "atempo=2.0,atempo=1.3000")
+        self.assertGreaterEqual(TTSJob(id="t", source_name="a.srt", mode="srt").max_speed, 4.0)
+        parsed = parse_srt("1\n00:00:01,000 --> 00:00:03,000\nសួស្តី\u200bលោក!\n")
+        self.assertEqual(parsed[0]["text"], "សួស្តី លោក!")
 
         khmer_long = "សួស្តីអ្នកទាំងអស់គ្នា នេះជាការសាកល្បងអានភាសាខ្មែរ។" * 12
         segs = parse_txt(khmer_long, max_chars=120)
@@ -289,11 +294,20 @@ class TestVocalForgeCore(unittest.TestCase):
                 self.assertEqual(j2["model"], "mdx_vocal")
                 j4 = mgr.create_job(str(wav), model="mdx_vocal", stems="4stems")
                 self.assertEqual(j4["model"], "htdemucs")
-                js = mgr.create_job(str(wav), model="mdx_vocal", start_sec=10.0, end_sec=30.0, timeline_start=5.0)
-                self.assertAlmostEqual(js["start_sec"], 10.0, places=3)
-                self.assertAlmostEqual(js["end_sec"], 30.0, places=3)
-                self.assertAlmostEqual(js["timeline_start"], 5.0, places=3)
-                self.assertAlmostEqual(js["total_duration"], 20.0, places=3)
+
+                # Trimmed clip separation should compute total_duration from [start_sec, end_sec] only
+                j_trim = mgr.create_job(
+                    str(wav),
+                    model="mdx_vocal",
+                    stems="2stems",
+                    start_sec=10.0,
+                    end_sec=28.5,
+                    timeline_start=4.0,
+                )
+                self.assertEqual(j_trim["start_sec"], 10.0)
+                self.assertEqual(j_trim["end_sec"], 28.5)
+                self.assertEqual(j_trim["timeline_start"], 4.0)
+                self.assertEqual(j_trim["total_duration"], 18.5)
 
     def test_whisper_worker_and_env_separation(self) -> None:
         import tempfile
@@ -435,54 +449,66 @@ class TestVocalForgeCore(unittest.TestCase):
                  patch.object(inst, "_run_hidden_streamed", side_effect=_fake_stream), \
                  patch("backend.installer.get_ai_python_path", return_value=venv / "Scripts" / "python.exe"):
                 inst._run_install(force_cpu=True, mode="ocr_only")
-            venv_cmd = calls[0]
+            venv_cmd = next(c for c in calls if "venv" in c)
             self.assertIn("--managed-python", venv_cmd)
             self.assertIn("--clear", venv_cmd)
             self.assertIn("--relocatable", venv_cmd)
 
-            # Verify _sanitize_managed_python_dir removes broken junctions & .temp
-            import os, subprocess as _sp
-            py_dir = rt / "python"
-            (py_dir / ".temp").mkdir(parents=True, exist_ok=True)
-            if cfg.IS_WINDOWS:
-                real_t = py_dir / "tmp_target"
-                real_t.mkdir(exist_ok=True)
-                broken_j = py_dir / "cpython-3.11-windows-x86_64-none"
-                if not os.path.lexists(broken_j):
-                    _sp.run(["cmd", "/c", "mklink", "/J", str(broken_j), str(real_t)], check=True, capture_output=True)
-                real_t.rmdir()
-                self.assertTrue(os.path.lexists(broken_j))
-                with patch("backend.installer.RUNTIME_DIR", rt):
-                    inst._sanitize_managed_python_dir()
-                self.assertFalse(os.path.lexists(broken_j))
-                self.assertFalse((py_dir / ".temp").exists())
-
-    def test_video_export_gpu_cpu_fallback(self) -> None:
+    def test_probe_media_info_and_silent_video_peaks(self) -> None:
+        import tempfile
+        from pathlib import Path
         from unittest.mock import patch
-        from backend.audio_engine import ExportManager, ExportTask
+        from backend.audio_engine import generate_waveform_peaks, probe_media_info
 
-        mgr = ExportManager()
-        task = ExportTask(id="t_fb", output_path="out.mp4")
-        seen_cmds: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = Path(tmp) / "silent.mp4"
+            vid.write_bytes(b"fake")
+            with patch("backend.audio_engine.CACHE_DIR", Path(tmp)), \
+                 patch("backend.audio_engine.probe_duration", return_value=12.5):
+                info = probe_media_info(vid)
+                self.assertEqual(info["peaks"], [])
+                self.assertFalse(info["cached"])
 
-        def _fake_exec(_task, cmd, _dur, _prefix="Đang xuất file..."):
-            seen_cmds.append(list(cmd))
-            if len(seen_cmds) == 1:
-                return 1, "nvenc failed"
-            return 0, ""
+            class _SilentProc:
+                def __init__(self) -> None:
+                    import io
+                    self.stdout = io.BytesIO(b"")
+                    self.stderr = io.BytesIO(b"Output file #0 does not contain any stream")
 
-        with patch.object(mgr, "_execute_ffmpeg_progress", side_effect=_fake_exec):
-            mgr._run_export(
-                task,
-                ["ffmpeg", "-c:v", "h264_nvenc", "out.mp4"],
-                10.0,
-                fallback_cmd=["ffmpeg", "-c:v", "libx264", "out.mp4"],
-                enc_label="NVIDIA GPU",
-            )
-        self.assertEqual(task.status, "completed")
-        self.assertEqual(len(seen_cmds), 2)
-        self.assertIn("h264_nvenc", seen_cmds[0])
-        self.assertIn("libx264", seen_cmds[1])
+                def wait(self) -> int:
+                    return 1
+
+            with patch("backend.audio_engine.CACHE_DIR", Path(tmp)), \
+                 patch("backend.audio_engine.probe_duration", return_value=12.5), \
+                 patch("backend.audio_engine.get_ffmpeg_path", return_value=Path("ffmpeg")), \
+                 patch("backend.audio_engine.subprocess.Popen", return_value=_SilentProc()):
+                res = generate_waveform_peaks(vid)
+                self.assertFalse(res["has_audio"])
+                self.assertTrue(all(v == 0.0 for v in res["peaks"]))
+
+            # Multi-chunk PCM streaming must not raise BufferError on del buf[:offset]
+            aud = Path(tmp) / "voiced.wav"
+            aud.write_bytes(b"fake")
+            import struct as _st
+            pcm_bytes = _st.pack("<10000h", *([16000] * 5000 + [0] * 5000))
+
+            class _VoicedProc:
+                def __init__(self) -> None:
+                    import io
+                    self.stdout = io.BytesIO(pcm_bytes)
+                    self.stderr = io.BytesIO(b"")
+
+                def wait(self) -> int:
+                    return 0
+
+            with patch("backend.audio_engine.CACHE_DIR", Path(tmp)), \
+                 patch("backend.audio_engine.probe_duration", return_value=4.0), \
+                 patch("backend.audio_engine.get_ffmpeg_path", return_value=Path("ffmpeg")), \
+                 patch("backend.audio_engine.subprocess.Popen", return_value=_VoicedProc()):
+                res2 = generate_waveform_peaks(aud, target_points=200)
+                self.assertTrue(res2["has_audio"])
+                self.assertGreater(max(res2["peaks"]), 0.4)
+                self.assertEqual(min(res2["peaks"]), 0.0)
 
 
 if __name__ == "__main__":

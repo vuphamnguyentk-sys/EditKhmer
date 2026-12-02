@@ -59,8 +59,8 @@ def start_backend_server(port: int) -> threading.Thread:
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
 
-    # Wait for HTTP 200 OK on static root (not /api/env which spawns cold Python probe)
-    deadline = time.monotonic() + 12.0
+    # Wait for HTTP 200 OK on root "/" (instant, does not block on GPU/runtime probing)
+    deadline = time.monotonic() + 20.0
     health_url = f"http://127.0.0.1:{port}/"
     while time.monotonic() < deadline:
         try:
@@ -159,15 +159,70 @@ class DesktopBridge:
         return [str(Path(p)) for p in result]
 
 
+def _show_error_dialog(title: str, message: str) -> None:
+    """Show a native Windows dialog if running without console, or print to stderr."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, str(message), str(title), 0x10)
+            return
+        except Exception:
+            pass
+    print(f"[{title}] {message}", file=sys.stderr)
+
+
+def _run_browser_fallback(url: str, reason: str, data_dir: Path) -> None:
+    """Fallback cleanly to the system web browser when Edge WebView2 / pythonnet is unavailable."""
+    import webbrowser
+
+    try:
+        (data_dir / "startup.log").write_text(
+            f"WebView fallback triggered: {reason}\nURL: {url}\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    try:
+        webbrowser.open(url)
+    except Exception:
+        _show_error_dialog(
+            APP_NAME,
+            f"Không mở được cửa sổ WebView2 ({reason}).\nHãy mở trình duyệt và truy cập: {url}",
+        )
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        sys.exit(0)
+
+
 def main() -> None:
+    import tempfile
+    import traceback
+
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--web", action="store_true", help="Run as local web server without PyWebView window")
     parser.add_argument("--port", type=int, default=0, help="Port to bind (0 = auto)")
     args = parser.parse_args()
 
-    port = args.port or find_free_port()
-    url = f"http://127.0.0.1:{port}"
-    start_backend_server(port)
+    from backend.config import APP_DATA_DIR
+
+    try:
+        port = args.port or find_free_port()
+        url = f"http://127.0.0.1:{port}"
+        start_backend_server(port)
+    except Exception as exc:
+        tb = traceback.format_exc()
+        try:
+            (APP_DATA_DIR / "startup_error.log").write_text(tb, encoding="utf-8")
+        except Exception:
+            pass
+        _show_error_dialog(
+            f"{APP_NAME} - Lỗi khởi động",
+            f"Không khởi động được máy chủ cục bộ:\n{exc}\n\nChi tiết lưu tại: {APP_DATA_DIR / 'startup_error.log'}",
+        )
+        sys.exit(1)
 
     if args.web:
         print(f"{APP_NAME} running at {url}")
@@ -179,15 +234,9 @@ def main() -> None:
 
     try:
         import webview
-    except ImportError:
-        print(f"pywebview chưa được cài, chạy chế độ web tại {url}")
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            sys.exit(0)
-
-    from backend.config import APP_DATA_DIR
+    except Exception as exc:
+        _run_browser_fallback(url, f"pywebview import failed: {exc}", APP_DATA_DIR)
+        return
 
     bridge = DesktopBridge()
     window = webview.create_window(
@@ -242,30 +291,45 @@ def main() -> None:
     except Exception:
         pass
 
-    # Watchdog: if WebView2 ever stalls on initial navigation, force reload
+    # Watchdog: if WebView2 ever stalls on initial navigation, force reload once
     def _watchdog() -> None:
-        for delay in (2.2, 3.5):
-            time.sleep(delay)
-            try:
-                has_app = window.evaluate_js("Boolean(document.getElementById('app'))")
-                if has_app:
-                    return
+        time.sleep(2.5)
+        try:
+            has_app = window.evaluate_js("Boolean(document.getElementById('app'))")
+            if not has_app:
                 window.load_url(url)
-            except Exception:
-                pass
+        except Exception:
+            pass
 
     threading.Thread(target=_watchdog, daemon=True).start()
 
     webview_cache = APP_DATA_DIR / "webview_cache"
-    webview_cache.mkdir(parents=True, exist_ok=True)
+    try:
+        webview_cache.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        webview_cache = Path(tempfile.gettempdir()) / "EditKhmer_webview_cache"
+        webview_cache.mkdir(parents=True, exist_ok=True)
 
-    # On Windows, Edge WebView2 is built-in on Win10/11 and renders 60fps Canvas smoothly
-    webview.start(
-        gui="edgechromium" if sys.platform == "win32" else None,
-        storage_path=str(webview_cache),
-        private_mode=False,
-        debug=False,
-    )
+    # On Windows, prefer Edge WebView2; if missing (older Win10) or cache path fails, fall back cleanly
+    try:
+        webview.start(
+            gui="edgechromium" if sys.platform == "win32" else None,
+            storage_path=str(webview_cache),
+            private_mode=False,
+            debug=False,
+        )
+    except Exception as first_err:
+        try:
+            fallback_cache = Path(tempfile.gettempdir()) / "EditKhmer_webview_cache"
+            fallback_cache.mkdir(parents=True, exist_ok=True)
+            webview.start(
+                gui=None,
+                storage_path=str(fallback_cache),
+                private_mode=False,
+                debug=False,
+            )
+        except Exception as second_err:
+            _run_browser_fallback(url, f"{first_err} | fallback: {second_err}", APP_DATA_DIR)
 
 
 if __name__ == "__main__":
